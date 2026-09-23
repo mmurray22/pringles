@@ -50,34 +50,35 @@ def main():
     MAX_RING_SIZE = 6
     pktgenGraphs = PktgenGraphs()
     pktgenGraphs.initialize(sys.argv[0])
+    duration = 20
     for i in range(6, MAX_RING_SIZE+1):
         grid_size = i if i % 2 == 0 else i + 1
         # Packet generation graph: Queue Timeseries Graph
 
-        timeseries_df = [pipe[1] for switch in datastore[i].values() for pipe in switch.values()]
+        timeseries_df = [(switch_id, pipe_id, pipe[1]) for switch_id, switch in datastore[i].items() for pipe_id, pipe in switch.items()]
         graph_name = "queue_timeseries_test"
         graph_type = "line"
-        pktgenGraphs.graph_grid(timeseries_df, "queue_count_timeseries", "time", "Queue Count Over Time", graph_name, graph_type, 1, grid_size)
+        pktgenGraphs.graph_grid(timeseries_df, "queue_count_timeseries", "time", "Queue Count Over Time", graph_name, graph_type, 1, grid_size, duration)
 
         # Packet generation graph: Average Latency Timeseries Graph
         graph_name = "avg_latency_timeseries_test"
         graph_type = "line"
-        pktgenGraphs.graph_grid(timeseries_df, "avg_lat_timeseries", "time", "Average Latency", graph_name, graph_type, 1, grid_size)
+        pktgenGraphs.graph_grid(timeseries_df, "avg_lat_timeseries", "time", "Average Latency", graph_name, graph_type, 1, grid_size, duration)
 
         # Packet generation graph: Throughput Timeseries Graph
         graph_name = "tput_timeseries_test"
         graph_type = "line"
-        pktgenGraphs.graph_grid(timeseries_df, "tput_timeseries", "time", "Throughput", graph_name, graph_type, 1, grid_size)
+        pktgenGraphs.graph_grid(timeseries_df, "tput_timeseries", "time", "Throughput", graph_name, graph_type, 1, grid_size, duration)
 
         # Packet generation graph: True Pktgen Rate Timeseries Graph
         graph_name = "pktgen_timeseries_test"
         graph_type = "line"
-        pktgenGraphs.graph_grid(timeseries_df, "true_gen_pkt_rate_timeseries", "time", "Packet Generation Rate", graph_name, graph_type, 1, grid_size)
+        pktgenGraphs.graph_grid(timeseries_df, "true_gen_pkt_rate_timeseries", "time", "Packet Generation Rate", graph_name, graph_type, 1, grid_size, duration)
 
         # Number of packets graph: Packets over time
         graph_name = "num_pkts_test"
         graph_type = "line"
-        pktgenGraphs.graph_grid(timeseries_df, "num_pkts_timeseries", "time", "Number of Packets Over Time", graph_name, graph_type, 1, grid_size)
+        pktgenGraphs.graph_grid(timeseries_df, "num_pkts_timeseries", "time", "Number of Packets Over Time", graph_name, graph_type, 1, grid_size, duration)
 
 
     ########### AGGREGATE GRAPHS ########################
@@ -102,7 +103,9 @@ def main():
     tput_lat_columns = [tput_columns, lat_columns]
     tput_lat_df = pd.DataFrame({"Throughput (pps)": tput_columns, "Latency (us)": lat_columns})
     graph_type = "line"
-    pktgenGraphs.graph(tput_lat_df, "Latency (us)", "Throughput (pps)", "Throughput vs. Latency as ringe sizes increases", graph_name, graph_type)
+    pktgenGraphs.graph(tput_lat_df, "Latency (us)", "Throughput (pps)", "Throughput vs. Latency as ringe sizes increases", graph_name, graph_type, duraton)
+
+    pktgenGraphs.write_dashboard()
 
 
 if __name__ == "__main__":

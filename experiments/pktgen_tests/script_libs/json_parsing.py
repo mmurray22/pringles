@@ -84,14 +84,14 @@ def parse_jsons(target_files, datastore, logger):
 
             interval_s = float(data["timeseries_interval_ms"])/1000
             duration = data["duration"]
-            timeseries_df["time"] = list(np.arange(0, duration, interval_s))
+            timeseries_df["time"] = data["time"] #list(np.arange(0, duration, interval_s))
             for key in data.keys():
                 # Get type of the value
                 if type(data[key]) is list:
                     # If the value is an array, add to timeseries dataframe
                     if len(data[key]) < len(timeseries_df["time"]):
                         # insert dummy values at the beginning
-                        num_zeroes = duration*10 - len(data[key])
+                        num_zeroes = len(timeseries_df["time"]) - len(data[key])
                         data[key] = [0]*int(num_zeroes) + data[key]
                     timeseries_df[key] = data[key]
                 else:
