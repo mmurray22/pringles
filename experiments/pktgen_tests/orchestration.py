@@ -35,6 +35,7 @@ import argparse
 import signal
 import subprocess
 import yaml
+import math
 from dataclasses import dataclass, asdict, replace
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -135,7 +136,10 @@ class ExperimentConfig:
     # Each entry is [switch_id, pipe_id], IN RING ORDER (matches the topology diagram).
     # Used only to compute each pipe's next-hop port -- NOT used to decide how many
     # physical processes/nodes to launch (that's still one per physical switch).
-    ring_topo: List[List[int]]
+    ring_topo: List[int]
+    full_ring_topo: List[List[int]]
+    ring_sizes_to_test: Optional[List[int]]
+    active_switches_to_test: List[List[int]]
     # Indexed as [switch_id][target_switch_id] -> devport on switch_id with a cable
     # running to target_switch_id. When target_switch_id == switch_id, this is an
     # unused sentinel (0) -- that case is handled by ports_to_pipelines_per_switch
@@ -146,15 +150,10 @@ class ExperimentConfig:
     # traffic sent to it from WITHIN this same switch (i.e. the intra-chip relay
     # port for that pipe). Used for the same-switch hop case in ring routing.
     ports_to_pipelines_per_switch: List[List[int]]
-    loopback_ports: List[List[List[int]]]
+    recirc_ports: List[List[List[int]]]
     wait_ports: List[List[List[int]]]
     switch_ports: List[List[List[int]]]
     total_recirc_ports: List[int]  # Converted from int to List[int]
-    # Which PREFIX LENGTHS of ring_topo to test, e.g. [1, 2, 4] tests
-    # ring_topo[:1], ring_topo[:2], ring_topo[:4] as three separate runs.
-    # Leave unset (None/empty) to automatically test every prefix length
-    # from 1 through len(ring_topo).
-    ring_sizes_to_test: Optional[List[int]] = None
     duration: int = 30
     # How long (in whatever units test.py's pktgen-start logic expects, e.g. seconds)
     # every NON-primary switch should wait before beginning packet generation, to
@@ -163,18 +162,27 @@ class ExperimentConfig:
     wait_time: int = 5
     ns_lower_bound_time: int = 5000 # 5 microseconds
     ns_upper_bound_time: int = 10000 # 10 microseconds
+    time_interval_ms: int = 1000
     jumpbox: Optional[str] = None
-    primary_switch_id: int = 3
-    primary_pipe_id: int = 0
+    primary_physical_switch_id: int = 0
+    primary_logical_switch_id: int = 2
+    primary_pipe_id: int = 1
+    view_change_switch: int = 0
+    view_change_pipe: int = 0
+    trigger_wait_time: int = 5
+    do_view_change: bool = False
     payload_size: int = 100
     acks_required: int = 1
     sde_path: str = "/root/bf-sde-9.4.0/"
-    p4_program_name: str = "pktgen"
-    p4_program_dir: str = "/root/pringles/code/p4/pktgen_tests"
+    p4_program_name: str = "viewchange"
+    p4_program_dir: str = "/root/pringles/code/p4/pktgen_tests/full_test"
     remote_json_dir: str = "/root"
     local_results_dir: str = "/home/mic/Programming/PhD/pringles/experiments/pktgen_tests/results"
     nsperpkt: List[int] = None
     exp_type: int = 1
+    num_shards: int = 1
+    shard_size: int = 1
+    timeout: int = 1
 
 @dataclass
 class SwitchNode:
@@ -283,28 +291,24 @@ class RemoteBenchmarkOrchestrator:
         """Which of this switch's pipes actually appear as ring members."""
         return [pipe for (sw, pipe) in self.config.ring_topo if sw == switch_id]
 
-    def _build_pipe_entry(self, node_log, switch_id: int, pipe_id: int, cntrl_port_override: Optional[tuple] = None) -> dict:
+    def _build_pipe_entry(self, node_log, switch_id: int, pipe_id: int, logical_switch_id: int, next_ring_hop_id: int) -> dict:
         """Builds the per-pipe sub-config dict embedded in this switch's single YAML.
 
-        If cntrl_port_override is given as (cntrl_port, cntrl_port_is_loopback), it's
-        used directly instead of computing this pipe's own next-hop in the ring --
-        for a pipe that isn't actually part of this run's ring_topo, but whose tables
-        still need to be set up on the ASIC regardless (both MyIngress0/MyIngress1
-        need SOME valid configuration). Everything else (loopback_ports, wait_ports, switch_ports,
+        Everything else (recirc_ports, wait_ports, switch_ports,
         ports_to_ring_members, recirc truncation) is still built normally."""
         num_ring_members = len(self.config.ring_topo)
 
         # Recirculation ports
-        if switch_id < len(self.config.loopback_ports) and pipe_id < len(self.config.loopback_ports[switch_id]):
-            active_loopback_ports = list(self.config.loopback_ports[switch_id][pipe_id])
+        if switch_id < len(self.config.recirc_ports) and pipe_id < len(self.config.recirc_ports[switch_id]):
+            active_recirc_ports = list(self.config.recirc_ports[switch_id][pipe_id])
             active_switch_ports = self.config.switch_ports[switch_id][pipe_id]
         else:
             node_log.warning(f"No specific loopback array mapped for switch {switch_id} pipe {pipe_id}. Defaulting to empty array.")
-            active_loopback_ports = []
+            active_recirc_ports = []
             active_switch_ports = []
 
         # Wait ports
-        if switch_id < len(self.config.loopback_ports) and pipe_id < len(self.config.loopback_ports[switch_id]):
+        if switch_id < len(self.config.recirc_ports) and pipe_id < len(self.config.recirc_ports[switch_id]):
             active_wait_ports = list(self.config.wait_ports[switch_id][pipe_id])
         else:
             node_log.warning(f"No specific wait array mapped for switch {switch_id} pipe {pipe_id}. Defaulting to empty array.")
@@ -315,59 +319,16 @@ class RemoteBenchmarkOrchestrator:
         else:
             node_log.warning(f"No ports_to_ring_members entry for switch {switch_id}. Defaulting to empty array.")
             active_ring_ports = []
-
-        is_designated_primary = (switch_id == self.config.primary_switch_id)
-
-        # Feature Addition: If this is the designated primary (switch, pipe), apply
-        # the current sweep iteration's recirc port subset. TODO: What does this mean?
-        if is_designated_primary:
-            active_loopback_ports = active_loopback_ports[:self.current_recirc]
-            node_log.info(f"Primary pipe (switch {switch_id}, pipe {pipe_id}) configured with dynamic "
-                           f"loopback port subset: {active_loopback_ports}")
-
-        if cntrl_port_override is not None:
-            active_cntrl_port, cntrl_port_is_loopback = cntrl_port_override
-            node_log.info(f"[Switch {switch_id} Pipe {pipe_id}] Not part of this run's ring_topo -- "
-                           f"reusing active pipe's cntrl_port {active_cntrl_port} "
-                           f"(loopback={cntrl_port_is_loopback}) so its tables still get configured.")
-        else:
-            try:
-                idx = self.config.ring_topo.index([switch_id, pipe_id])
-            except ValueError:
-                print(f"[{switch_id}, {pipe_id}] is not in the ring topology array")
-                sys.exit()
-
-            next_switch_id, next_pipe_id = self.config.ring_topo[(idx + 1) % num_ring_members]
-
-            if next_switch_id == switch_id:
-                # Intra-chip hop: next ring member is the OTHER pipe on this SAME switch.
-                # The port to use depends on which PIPE we're reaching, not the switch
-                # as a whole -- looked up in ports_to_pipelines_per_switch, keyed by the
-                # NEXT pipe's id (i.e. "the port that pipe uses to receive traffic sent
-                # to it from within this switch"). This port MUST be configured in
-                # loopback mode, since the bits never leave the ASIC.
-                active_cntrl_port = self.config.ports_to_pipelines_per_switch[switch_id][next_pipe_id]
-                cntrl_port_is_loopback = True
-                node_log.info(f"[Switch {switch_id} Pipe {pipe_id}] Next hop is intra-chip (-> pipe {next_pipe_id}); "
-                               f"using relay port {active_cntrl_port} (loopback)")
-            else:
-                # Inter-switch hop: a real cable to a real front-panel port on another
-                # switch. This port must NOT be configured in loopback mode.
-                active_cntrl_port = active_ring_ports[next_switch_id]
-                cntrl_port_is_loopback = False
-                node_log.info(f"[Switch {switch_id} Pipe {pipe_id}] Next hop is inter-switch (-> switch {next_switch_id}); "
-                               f"using cable port {active_cntrl_port} (no loopback)")
-
         return {
             "pipe_id": pipe_id,
-            "cntrl_port": active_cntrl_port,
-            "cntrl_port_is_loopback": cntrl_port_is_loopback,
-            "loopback_ports": active_loopback_ports,
+            "port_to_pipe_0": self.config.ports_to_pipelines_per_switch[switch_id],
+            "recirc_ports": active_recirc_ports,
             "wait_ports": active_wait_ports,
-            "switch_ports": active_switch_ports,
-            "ports_to_ring_members": active_ring_ports,
+            "switch_ports": [], #active_switch_ports,
+            "physical_ports": active_ring_ports,
             "total_recirc_ports": self.current_recirc,
-
+            "next_ring_hop_id": next_ring_hop_id,
+            "logical_switch_id": logical_switch_id
         }
 
     def _generate_and_copy_configs(self, node: SwitchNode):
@@ -375,11 +336,20 @@ class RemoteBenchmarkOrchestrator:
         node_log = NodeLoggerAdapter(logger, {'node': f"Switch-{node.switch_id}"})
         num_ring_members = len(self.config.ring_topo)
 
-        active_pipes = self._active_pipes_for_switch(node.switch_id)
+        # Get active pipes
+        active_pipes = []
+        max_physical_switch_id = math.ceil(num_ring_members/2)
+        if max_physical_switch_id >= node.switch_id:
+            if self.config.full_ring_topo[node.switch_id][0] in self.config.ring_topo:
+                active_pipes.append(0)
+            if self.config.full_ring_topo[node.switch_id][1] in self.config.ring_topo:
+                active_pipes.append(1)
         if not active_pipes:
             node_log.warning(f"Switch {node.switch_id} has no pipes present in ring_topo -- nothing to configure!")
+        else:
+            node_log.warning(f"Switch {node.switch_id} has two pipes, with following active status: pipe 0 - {0 in active_pipes}, pipe 1 - {1 in active_pipes}")
 
-        is_designated_primary = (node.switch_id == self.config.primary_switch_id)
+        is_designated_primary = (node.switch_id == self.config.primary_physical_switch_id)
 
         # Both pipes' tables must be set up on the ASIC regardless of how many are
         # actually part of this run's ring topology. For a pipe that IS in ring_topo,
@@ -390,31 +360,31 @@ class RemoteBenchmarkOrchestrator:
         # port setup.
         pipes_cfg = [None, None]
         for pipe_id in active_pipes:
-            pipes_cfg[pipe_id] = self._build_pipe_entry(node_log, node.switch_id, pipe_id)
+            logical_switch_id = self.config.full_ring_topo[node.switch_id][pipe_id]
+            next_ring_hop_id = self.config.ring_topo[(self.config.ring_topo.index(logical_switch_id) + 1) % num_ring_members]
+            pipes_cfg[pipe_id] = self._build_pipe_entry(node_log, node.switch_id, pipe_id, logical_switch_id, next_ring_hop_id)
 
         reference_entry = next((e for e in pipes_cfg if e is not None), None)
         for pipe_id in (0, 1):
             if pipes_cfg[pipe_id] is None:
-                if reference_entry is None:
-                    node_log.warning(f"Switch {node.switch_id} has no active pipe to source a reference "
-                                      f"cntrl_port from for pipe {pipe_id} -- leaving it as an unused default.")
-                    override = (0, False)
-                else:
-                    override = (reference_entry['cntrl_port'], reference_entry['cntrl_port_is_loopback'])
+                logical_switch_id = self.config.full_ring_topo[node.switch_id][pipe_id]
                 pipes_cfg[pipe_id] = self._build_pipe_entry(
-                    node_log, node.switch_id, pipe_id, cntrl_port_override=override
+                    node_log, node.switch_id, pipe_id, logical_switch_id, 0
                 )
 
         # active_pipe tells test.py whether this pipe's packet generator should
         # actually be turned on -- true only for pipes genuinely present in this
         # run's ring_topo, false for a pipe that just got a harmless placeholder
-        # config so its tables could be set up (see cntrl_port_override above).
+        # config so its tables could be set up
         for pipe_id in (0, 1):
             pipes_cfg[pipe_id]["active_pipe"] = (pipe_id in active_pipes)
 
         config_dict = {
             "num_switches": num_ring_members,
-            "cntrl_timeout": 10,
+            "active_switches": self.config.ring_topo,
+            "physical_switch_to_logical": self.config.full_ring_topo,
+            "physical_switch_id": node.switch_id,
+            "view_timeout_ms": 30,
             "meta_circulate": 1,
             "out_cntrl": 1,
             "in_cntrl": 1,
@@ -422,19 +392,23 @@ class RemoteBenchmarkOrchestrator:
             "cpu_port": 192,
             "start_view": 1,
             "device_number": 0,
-            "size_of_ring": num_ring_members,
             "port_fec": "BF_FEC_TYP_NONE",
             "port_speed": "BF_SPEED_100G",
             "loopback_mode": "BF_LPBK_MAC_NEAR",
             "ack_threshold": self.config.acks_required,
-            "primary_switch_id": self.config.primary_switch_id,
+            "time_interval_ms": self.config.time_interval_ms,
+            "primary_physical_switch_id": self.config.primary_physical_switch_id,
+            "primary_logical_switch_id": self.config.primary_logical_switch_id,
             "primary_pipe_id": self.config.primary_pipe_id,
+            "view_change_pipe": self.config.view_change_pipe,
+            "view_change_switch": self.config.view_change_switch,
+            "trigger_wait_time": self.config.trigger_wait_time,
+            "do_view_change": self.config.do_view_change,
             "payload_size": self.config.payload_size,
             "duration": self.config.duration,
             "sde_path": self.config.sde_path,
             "p4_program_name": self.config.p4_program_name,
             "p4_program_dir": self.config.p4_program_dir,
-            "switch_id": node.switch_id,
             "is_primary": node.is_primary,
             "wait_time": 5 if node.is_primary else self.config.wait_time,
             "lower_time_bound": self.current_lower_time_bound,
@@ -444,6 +418,9 @@ class RemoteBenchmarkOrchestrator:
             "send_cntrl_pkt": 1 if is_designated_primary else 0,
             "pipes": pipes_cfg,
             "experiment_type": self.config.exp_type,
+            "num_shards": self.config.num_shards,
+            "shard_size": self.config.shard_size,
+            "timeout": self.config.timeout
         }
 
         yaml_content = "---\n# Automatically generated by P4 Switch Benchmarking Orchestrator\n" + \
@@ -455,6 +432,7 @@ class RemoteBenchmarkOrchestrator:
         try:
             with open(local_yaml_staging, "w") as y_file:
                 y_file.write(yaml_content)
+            print(yaml_content)
         except Exception as e:
             node_log.warning(f"An error occurred: {local_yaml_staging}")
 
@@ -463,6 +441,9 @@ class RemoteBenchmarkOrchestrator:
 
         self.run_scp(node, local_yaml_staging, self.remote_yaml_path, False)
         self.run_scp(node, self.config_json_path, self.config_json_path, False)
+
+
+
         #scp_base = ["scp", "-o", "StrictHostKeyChecking=no"]
         #if self.config.jumpbox:
         #    scp_base += ["-J", self.config.jumpbox]
@@ -498,7 +479,6 @@ class RemoteBenchmarkOrchestrator:
             futures = [executor.submit(self._generate_and_copy_configs, node) for node in self.nodes]
             for future in as_completed(futures):
                 future.result()
-
         log.info("Launching data plane switch daemons across remote cluster...")
         # Non-primary switches must be fully up before the primary switch sends the
         # control packet -- launch every non-primary node first, primary node last.
@@ -729,17 +709,18 @@ def main():
     signal.signal(signal.SIGTERM, laptop_sig_handler)
 
     # Core Parameter Matrix Sweep (Nested Loop for matrix combinations)
-    ring_sizes = config.ring_sizes_to_test or list(range(1, len(config.ring_topo) + 1))
-    for ring_size in ring_sizes:
-        if ring_size < 1 or ring_size > len(config.ring_topo):
+    ring_sizes = config.ring_sizes_to_test
+    for idx in range(0, len(ring_sizes)):
+        ring_size = ring_sizes[idx]
+        if ring_size < 1 or ring_size > 6: # TODO: CONSTANT
             log.critical(f"ring_size {ring_size} is out of range for a ring_topo of length "
                          f"{len(config.ring_topo)} -- skipping.")
             continue
 
         # Truncate ring_topo to its first `ring_size` entries for this run. Everything else
-        # (ports_to_ring_members, loopback_ports, switch_ports) stays indexed by [switch][pipe],
+        # (ports_to_ring_members, recirc_ports, switch_ports) stays indexed by [switch][pipe],
         # not by ring position, so it needs no truncation -- only ring_topo itself does.
-        truncated_ring_topo = config.ring_topo[:ring_size]
+        truncated_ring_topo = config.active_switches_to_test[idx]
         config_for_run = replace(config, ring_topo=truncated_ring_topo)
 
         for current_lower_time_bound in config_for_run.ns_lower_bound_time:
@@ -754,7 +735,9 @@ def main():
                     # One node per PHYSICAL SWITCH -- a switch is included if either of its
                     # pipes appears anywhere in this run's truncated ring_topo. Its single
                     # control-plane process will configure whichever of its pipes are active.
-                    switches_in_ring = {sw for (sw, _pipe) in config_for_run.ring_topo}
+                    total_num_physical_switches = math.ceil(ring_size/2)
+                    switches_in_ring = {sw for sw in range(0, total_num_physical_switches)}
+                    log.info(f" Active switches ring members this run: {switches_in_ring}")
 
                     nodes = []
                     for s in switch_inventory:
@@ -765,7 +748,7 @@ def main():
                             mgmt_ip=s["mgmt_ip"],
                             username=s["username"],
                             ssh_key_path=s["ssh_key_path"],
-                            is_primary=(s["switch_id"] == config_for_run.primary_switch_id)
+                            is_primary=(s["switch_id"] == config_for_run.primary_physical_switch_id)
                         )
                         nodes.append(snode)
 
@@ -773,14 +756,14 @@ def main():
                         log.critical("No valid switch nodes matching topology! Aborting loop...")
                         break
 
-                    # Safety net: the configured primary_switch_id might not be part of this
+                    # Safety net: the configured primary_physical_switch_id might not be part of this
                     # ring_size's prefix (e.g. primary is ring_topo[1] but ring_size=1 only
                     # includes ring_topo[0]). Without a primary, telemetry collection has
                     # nothing to pull from -- fall back to the first node in the ring so
                     # results are still collected, but say so loudly.
                     if not any(n.is_primary for n in nodes):
                         nodes[0].is_primary = True
-                        log.warning(f"Configured primary_switch_id={config_for_run.primary_switch_id} is not part "
+                        log.warning(f"Configured primary_physical_switch_id={config_for_run.primary_physical_switch_id} is not part "
                                     f"of this ring_size={ring_size} prefix. Falling back to switch "
                                     f"{nodes[0].switch_id} as primary for telemetry collection purposes.")
 
