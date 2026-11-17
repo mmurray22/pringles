@@ -56,11 +56,18 @@ recirc_ports = [
     [[56], [172]]
 ]
 wait_ports = [
-    [[20, 56], [172, 184]],
-    [[20, 56], [172, 184]],
-    [[20, 56], [172, 184]],
-    [[20, 28], [140, 164]]
+    [[20], [172]],
+    [[20], [172]],
+    [[20], [172]],
+    [[20], [140]]
 ]
+
+#wait_ports = [
+#    [[20, 56], [172, 184]],
+#    [[20, 56], [172, 184]],
+#    [[20, 56], [172, 184]],
+#    [[20, 28], [140, 164]]
+#]
 
 # Indexed as [switch_id][pipe_id] -> list of front-panel devports belonging to
 # that pipe. Same split rule as above.
@@ -76,7 +83,7 @@ duration = 20
 wait_time = 18
 ns_lower_bound_time = [0] #, 10, 100, 1000, 10000]
 ns_upper_bound_time = 60000
-time_interval_ms = 1000
+time_interval_ms = 100
 #jumpbox = "micahmurray@watson.millennium.berkeley.edu"
 jumpbox = "micahmurray@169.229.48.63"
 primary_physical_switch_id = 0

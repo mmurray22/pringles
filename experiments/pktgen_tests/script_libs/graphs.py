@@ -149,6 +149,29 @@ class PktgenGraphs:
         )
         self.timeseries.setdefault(ring_size, []).append((title, fig))
     
+
+    # NEW: one figure per (switch, pipe): a metric on top, that pipe's queue lines underneath,
+    # sharing ONE x axis. Each trace carries its own x array, so the two series may be sampled
+    # at different times -- as long as both are measured from the same t0.
+    def graph_queue_vs_metric(self, switch_id, pipe_id, ts_df, queue_dfs, metric_col, title, ring_size):
+        palette = px.colors.qualitative.Dark24
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08)
+        fig.add_trace(go.Scatter(x=ts_df["time"], y=ts_df[metric_col], mode="lines",
+                                 name=metric_col, line=dict(color="black")), row=1, col=1)
+        for i, port in enumerate(sorted(queue_dfs, key=_port_sort_key)):
+            df = queue_dfs[port]
+            if df.empty or df["queue_count_timeseries"].max() == 0:    # skip idle ports
+                continue
+            fig.add_trace(go.Scatter(x=df["time"], y=df["queue_count_timeseries"], mode="lines",
+                                     name=f"Port {port}", line=dict(color=palette[i % len(palette)])),
+                          row=2, col=1)
+        fig.update_xaxes(title_text="time (s)", row=2, col=1)
+        fig.update_yaxes(title_text=metric_col, exponentformat="SI", row=1, col=1)
+        fig.update_yaxes(title_text="queue (cells)", row=2, col=1)
+        fig.update_layout(title=f"{title}: Switch {switch_id}, Pipe {pipe_id}", template="seaborn",
+                          height=600, hovermode="x unified", legend=dict(title="Queue port"))
+        self.timeseries.setdefault(ring_size, []).append((f"{title} (S{switch_id} P{pipe_id})", fig))
+
     # ------------------------------------------------------------------ #
     # Per-ring-size timeseries grids
     # ------------------------------------------------------------------ #

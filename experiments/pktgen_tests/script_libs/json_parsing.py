@@ -17,6 +17,20 @@ import logging
 FILENAME_RE = re.compile(r'ringsize_(\d+)_switch_(\d+)_pipe(\d+)_\d+_nsperpkt\.json$')
 
 
+def normalize_per_pipe_lists(data):
+    """The test keeps per-pipe lists as {0: [...], 1: [...]}. If the JSON writer dumped the
+    WHOLE dict instead of this pipe's list, the file has {"0": [...], "1": [...]} (JSON
+    object keys are always strings) and every x[0] / len() below goes wrong. Pick this
+    pipe's own list using the file's "pipe_id". Files with plain lists are untouched."""
+    pid = str(data.get("pipe_id"))
+    for key in ("timestamps", "queue_timestamps"):
+        v = data.get(key)
+        if isinstance(v, dict):
+            if pid not in v:
+                raise ValueError(f"'{key}' is a dict with keys {sorted(v)} but this file is pipe {pid}")
+            data[key] = v[pid]
+
+
 def fix_shared_timestamps(data, logger=None, path=""):
     """Legacy two-pipe runs wrote ONE shared 'timestamps' list that both pipe threads
     appended to, so it has 2x the samples of every per-pipe series, in (pipe, pipe)
@@ -94,6 +108,7 @@ def parse_jsons(target_files, datastore, logger):
             with open(path, 'r') as f:
                 data = json.load(f)
                 filename_data = parse_filename(path)
+            normalize_per_pipe_lists(data)
             fix_shared_timestamps(data, logger, path)
 
             timeseries_df = pd.DataFrame()
@@ -112,6 +127,9 @@ def parse_jsons(target_files, datastore, logger):
             # one small dataframe per port instead: columns "time" and
             # "queue_count_timeseries", which is the shape graph_queue_lines expects.
             queue_data = data.pop("queue_count_timeseries", {})
+            # NEW: the queue monitor thread's own sample times (one per iteration, shared by all
+            # ports). pop() it so the generic loop below doesn't try to add it to timeseries_df.
+            queue_ts = data.pop("queue_timestamps", None)
             if isinstance(queue_data, list):
                 # Older files (like the earlier sample) still have a flat list with no
                 # port information. Wrap it as a single pseudo-port so those files
@@ -130,7 +148,10 @@ def parse_jsons(target_files, datastore, logger):
                 # queue graph is therefore reconstructed, not measured. If the sampler
                 # records real times, store them in the JSON and use those instead.
                 n_samples = len(counts)
-                if n_samples == len(data["timestamps"]):
+                if queue_ts and len(queue_ts) == n_samples:
+                    # NEW: real, measured sample times for the queue samples
+                    queue_times = queue_ts
+                elif n_samples == len(data["timestamps"]):
                     # NEW: if the queue was sampled once per timeseries interval, the
                     # sample count matches and we can use the REAL timestamps -- nothing
                     # reconstructed.
