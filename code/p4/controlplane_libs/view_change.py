@@ -227,7 +227,7 @@ class ViewChange:
         finalize_wait_t0 = time.time()
         while True:
             with self.arr_lock:
-                seen = len(set(p[TriggerViewChange].view_member_switch_id for p in self.received_start_view))
+                seen = len(set(p[FinalizeViewChange].view_member_switch_id for p in self.received_finalize_view))
             if seen >= len(self.active_switches) or (time.time() - finalize_wait_t0) >= self.view_timeout:
                 break
             time.sleep(0.0001)
