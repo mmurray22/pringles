@@ -392,19 +392,23 @@ class ViewChangeTest(BfRuntimeTest):
 		if add_t.is_alive():  # ADDED: the add did not finish within the bound
 		    print("[inject] drop-entry add STILL RUNNING after 1000 ms (not cancelled)")  # ADDED: log the timeout
 		else:
-		    print("[inject] drop-entry add returned after %.1f ms (a traceback above means it failed, e.g. 'Already exists')" % ((time.time() - t0) * 1e3))  # ADDED: log how long the add took; the thread prints its own traceback on error
+		    print("[inject] drop-entry add returned after %.1f ms (a traceback above means it failed, e.g. 'Already exists')" % ((t0 - vc_ts['inject_start']) * 1e3))  # ADDED: log how long the add took; the thread prints its own traceback on error
 		    start_time = time.time()
-        
+                restore_t = threading.Timer(target=drop_table.entry_del, args=(target, key)) # TODO: Not sure this works
+		restore_t.daemon = True
+		t_restore_start = time.time()
+		restore_t.start()
+
     	    cntrl_pkt_cnt = self.get_counter_number(bfrt_info, cntr_name)
             #print("Previously I received {} cntrl packets and now received {} cntrl packets".format(prev_cntrl_pkt_cnt, cntrl_pkt_cnt))
             if (prev_cntrl_pkt_cnt == cntrl_pkt_cnt) and (time.time() - start_time) > stall_threshold:
 	        t_stall = time.time()
                 vc_ts['stall'] = t_stall
-		if injected_trigger and restore_t is None and switch_id == self.view_change_leader:
-		    restore_t = threading.Thread(target=drop_table.entry_del, args=(target, key))
-		    restore_t.daemon = True
-		    t_restore_start = time.time()
-		    restore_t.start()
+		#if injected_trigger and restore_t is None and switch_id == self.view_change_leader:
+		#    restore_t = threading.Thread(target=drop_table.entry_del, args=(target, key))
+		#    restore_t.daemon = True
+		#    t_restore_start = time.time()
+		#    restore_t.start()
 	        curr_view = self.get_register_number(bfrt_info, target, "MyEgress{}.egress_current_view".format(pipe_id))
 		print("[vc-timeline] pipe %d +%6.1f ms  read egress_current_view" % (pipe_id, (time.time() - t_stall) * 1e3))
                 if prev_view < curr_view:
@@ -420,7 +424,7 @@ class ViewChangeTest(BfRuntimeTest):
 		else:
 		    pkt_it = 65534 # 2^16 - 1
 		print("[stall?] pipe %d: control counter %d -> %d unchanged for %.0f ms | view %d (register %d) | view_leader %d | iteration %d" % (pipe_id, prev_cntrl_pkt_cnt, cntrl_pkt_cnt, (time.time() - start_time) * 1e3, prev_view, curr_view, view_leader_set, raw_it))
-		time.sleep(0.02)
+		time.sleep(0.005)
 		if self.get_register_number_at_idx(bfrt_info, target, pkt_it_reg_name, 0) != raw_it:
 		    print("[stall?] pipe %d: FALSE ALARM, the token iteration advanced; no Triggers sent" % pipe_id)
 		    prev_cntrl_pkt_cnt = self.get_counter_number(bfrt_info, cntr_name)
@@ -452,6 +456,8 @@ class ViewChangeTest(BfRuntimeTest):
                 vc_ts['finalize_sent'] = viewChangeMaintainer.finalize_sent
                 vc_ts['finalize_wait_end'] = viewChangeMaintainer.finalize_wait_end
                 vc_ts['last_finalize_reply'] = viewChangeMaintainer.last_finalize_reply
+                vc_ts['rx_trigger'] = viewChangeMaintainer.rx_trigger
+                vc_ts['rx_finalize'] = viewChangeMaintainer.rx_finalize
 
 
                 if new_view_num == 0: # The View Change FAILED
@@ -460,30 +466,30 @@ class ViewChangeTest(BfRuntimeTest):
 
 		if new_view_num > prev_view:
 		    prev_view = new_view_num
-		    if restore_t is not None:
-		        restore_t.join(1.0)
-			if restore_t.is_alive():
-			    print("[restore] WARNING: the drop-entry delete is STILL running after 2000 ms; injecting anyway, this run may be tainted")
-			else:
-			    print("[restore] drop-entry delete finished %.1f ms after it was started at the stall decision (a traceback above means there was no entry to delete)" % ((time.time() - t_restore_start) * 1e3))
-                            vc_ts['restore_joined'] = time.time()
-		    print("[vc-timeline] pipe %d +%6.1f ms  restore joined" % (pipe_id, (time.time() - t_stall) * 1e3))
+		    #if restore_t is not None:
+		    #    restore_t.join(1.0)
+		    #    if restore_t.is_alive():
+		    #        print("[restore] WARNING: the drop-entry delete is STILL running after 2000 ms; injecting anyway, this run may be tainted")
+		    #    else:
+		    #        print("[restore] drop-entry delete finished %.1f ms after it was started at the stall decision (a traceback above means there was no entry to delete)" % ((time.time() - t_restore_start) * 1e3))
+                    #        vc_ts['restore_joined'] = time.time()
+		    #print("[vc-timeline] pipe %d +%6.1f ms  restore joined" % (pipe_id, (time.time() - t_stall) * 1e3))
 
 		    self.send_cntrl_packet(self.cpu_interface, CONST_MAC_DST, CONST_MAC_SRC, 0, prev_view, new_start_seq_no)
                     vc_ts['token_sent'] = time.time()
 		    print("[vc-timeline] pipe %d +%6.1f ms  TOKEN SENT: host-clock total from the stall decision to the new token" % (pipe_id, (time.time() - t_stall) * 1e3))
-                    register_name = "MyEgress{}.view_change_start_time".format(pipe_id)
-		    print(register_name)
-        	    view_change_start_time = self.get_register_number_at_idx(bfrt_info, target, register_name, 0)
-        	    view_change_end_time = self.get_register_number_at_idx(bfrt_info, target, register_name, 1)
-		    print("=============== Start time view change: {}ns and end time view change: {}ns".format(view_change_start_time, view_change_end_time))
-                    elapsed_time = 0
-		    if view_change_end_time < view_change_start_time:
-		    	view_change_end_time = (1 << 32) + view_change_end_time
-                    elapsed_time = view_change_end_time - view_change_start_time
-		    print("New view change end time: {}".format(view_change_end_time))	
-		    print("=============== View change elapsed time: {}ns".format(elapsed_time))
-                    self.view_change_duration = elapsed_time
+                    #register_name = "MyEgress{}.view_change_start_time".format(pipe_id)
+		    #print(register_name)
+        	    #view_change_start_time = self.get_register_number_at_idx(bfrt_info, target, register_name, 0)
+        	    #view_change_end_time = self.get_register_number_at_idx(bfrt_info, target, register_name, 1)
+		    #print("=============== Start time view change: {}ns and end time view change: {}ns".format(view_change_start_time, view_change_end_time))
+                    #elapsed_time = 0
+		    #if view_change_end_time < view_change_start_time:
+		    #	view_change_end_time = (1 << 32) + view_change_end_time
+                    #elapsed_time = view_change_end_time - view_change_start_time
+		    #print("New view change end time: {}".format(view_change_end_time))	
+		    #print("=============== View change elapsed time: {}ns".format(elapsed_time))
+                    #self.view_change_duration = elapsed_time
                     start_time = time.time()
             elif prev_cntrl_pkt_cnt != cntrl_pkt_cnt:
                 prev_cntrl_pkt_cnt = cntrl_pkt_cnt
@@ -493,7 +499,7 @@ class ViewChangeTest(BfRuntimeTest):
         self.view_change_time_breakdown[pipe_id] = vc_ts
 
     ######################################## Packet Gen Stats ###################################
-    def get_final_pktgen_stats(self, bfrt_info, target, duration, nsperpkt, num_recircs, pipe_id, num_pipelines, payload_size, exp_type, lower_time_bound, upper_time_bound, time_interval_ms):
+    def get_final_pktgen_stats(self, bfrt_info, target, duration, nsperpkt, num_recircs, pipe_id, num_pipelines, payload_size, exp_type, lower_time_bound, upper_time_bound, switch_id, time_interval_ms):
         # 1. Get a reference to the counter table
         pkts = 0
         pkts_tput = 0
@@ -534,7 +540,9 @@ class ViewChangeTest(BfRuntimeTest):
             "pipe_id": pipe_id,
             "timeseries_interval_ms": time_interval_ms,
             "do_view_change": int(self.do_view_change),
-            "view_change_duration": self.view_change_duration, # TODO THIS IS MISLEADING!!!
+            "view_change_leader": self.view_change_leader,
+            "switch_id": switch_id,
+            #"view_change_duration": self.view_change_duration, # TODO THIS IS MISLEADING!!!
             "view_change_breakdown": self.view_change_time_breakdown[pipe_id]
             #"baseline_pkts": self.baseline_pkts[pipe_id],
             #"baseline_curr_time": self.baseline_curr_time[pipe_id],
@@ -565,7 +573,8 @@ class ViewChangeTest(BfRuntimeTest):
               Canary(magic=165)
         #logger.info("CONTROL PACKET WE ARE SENDING:")
         #pkt.show()
-        sendp(pkt, iface=interface, verbose=True)
+        #sendp(pkt, iface=interface, verbose=True)
+        self.cntrl_socket.send(pkt)
 
     ######################################## Per Pipe Operations ###################################
     def pipe_queue_monitor(self, bfrt_info, targets, active_pipes, duration, queue_idx_map, queues_of_interest):
@@ -789,6 +798,7 @@ class ViewChangeTest(BfRuntimeTest):
 	port_fec = data['port_fec']
 	cpu_interface = data['cpu_interface']
         self.cpu_interface = cpu_interface
+        self.cntrl_socket = conf.L2socket(iface=cpu_interface)
 	cpu_port = data['cpu_port']
 	in_cntrl = data['in_cntrl']
 	out_cntrl = data['out_cntrl']
@@ -1080,4 +1090,5 @@ class ViewChangeTest(BfRuntimeTest):
 	        pipe_id = pipe_cfg['pipe_id']
 	        num_recirc_ports = pipe_cfg['total_recirc_ports']
                 logger.info("Processing pipe {} info!".format(pipe_id))
-                self.get_final_pktgen_stats(bfrt_info, targets[pipe_id], duration, nsperpkt, num_recirc_ports, pipe_id, num_pipelines, self.payload_size, experiment_type, lower_time_bound, upper_time_bound, self.time_interval_s*1000)
+                switch_id = pipe_cfg['logical_switch_id']
+                self.get_final_pktgen_stats(bfrt_info, targets[pipe_id], duration, nsperpkt, num_recirc_ports, pipe_id, num_pipelines, self.payload_size, experiment_type, lower_time_bound, upper_time_bound, switch_id, self.time_interval_s*1000)

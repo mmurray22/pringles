@@ -74,14 +74,16 @@ class ViewChange:
 
         self.arr_lock = threading.Lock()
 
-        self.trigger_sent = 0
+        self.trigger_sent = None
         self.trigger_wait_end = 0
         self.last_trigger_reply = 0
         self.finalize_sent = 0
         self.finalize_wait_end = 0
         self.last_finalize_reply = 0
-
-        self.cpu_socket = conf.L2socket(iface='enp5s0')
+        
+        self.rx_trigger = 0
+        self.rx_finalize = 0
+        self.cpu_socket = conf.L2socket(iface=interface) #'enp5s0')
 
     def __exit__(self):
         self.cpu_socket.close()
@@ -147,29 +149,24 @@ class ViewChange:
 
     def handle_pkt(self, ether_pkt):
         if ether_pkt[Ether].type == TYPE_VIEW_CHANGE:
-	    print("[sniffer %d] GOT A TriggerView PACKET!" % self.switch_id)
             startView = ether_pkt[TriggerViewChange]
-            startView.show()
             with self.arr_lock:
                 self.received_start_view.append(startView)
                 self.last_trigger_reply = time.time()
+                self.rx_trigger = self.rx_trigger + 1
         elif ether_pkt[Ether].type == TYPE_VIEW_ACK:
-	    print("[sniffer %d] GOT A FinalizeView PACKET!" % self.switch_id)
             finalView = ether_pkt[FinalizeViewChange]
-            finalView.show()
             with self.arr_lock:
 	    	self.received_finalize_view.append(finalView)
                 self.last_finalize_reply = time.time()
+                self.rx_finalize = self.rx_finalize + 1
 
     def collect_responses(self):
         sniff(iface = self.cpu_interface, L2socket=conf.L2socket, lfilter=self.is_returned, timeout=self.exp_duration, prn = lambda x: self.handle_pkt(x))
-        #sniff(iface=self.cpu_interface, L2socket=conf.L2socket, timeout=self.exp_duration, prn = lambda x: self.handle_pkt(x))
         print("Sniffing is over!")
 
     ##################################### Helper Functions for View Change ############################
     def prep_new_view(self, view_pkts):
-    	print("AT PREP NEW VIEW")
-	print(view_pkts)
         highest_quorum_seq_no = None
         members = []
         ring_idx = 0
@@ -185,9 +182,7 @@ class ViewChange:
 
 	#members = sorted([pkt[TriggerViewChange].view_member_switch_id for pkt in view_pkts]) <-- No sorting in this case cause of weird topology
 	responders = set(p[TriggerViewChange].view_member_switch_id for p in view_pkts)
-	print(responders)
 	members = [s for s in self.active_switches if s in responders]
-	print(members)
 	return (highest_quorum_seq_no, members)
 
     #################### View Change Leader #################################
@@ -201,31 +196,48 @@ class ViewChange:
             self.send_start_view_change(0, 0, prev_view)
             self.trigger_sent = time.time()
         sleep_time = .001
-        total_time_waited = 0
         list_of_start_view_pkts = []
-        time.sleep(self.view_timeout)
+        #time.sleep(self.view_timeout)
+
+        trigger_wait_t0 = time.time()
+        while True:
+            with self.arr_lock:
+                seen = len(set(p[TriggerViewChange].view_member_switch_id for p in self.received_start_view))
+            if seen >= len(self.active_switches) or (time.time() - trigger_wait_t0) >= self.view_timeout:
+                break
+            time.sleep(0.0001)
+
         self.trigger_wait_end = time.time()
 	with self.arr_lock:
 	    list_of_start_view_pkts = self.received_start_view
             if len(list_of_start_view_pkts) < self.view_member_threshold:
-                error = "DID NOT GET ENOUGH MEMBERS TO START THE VIEW"
+                error = "TRIGGER: DID NOT GET ENOUGH MEMBERS TO START THE VIEW"
                 self.logger.warn(error)
                 return (0, 0)
             (highest_seq_no, members) = self.prep_new_view(list_of_start_view_pkts)
+        
 	if len(members) < self.view_member_threshold:
-            error = "DID NOT GET ENOUGH MEMBERS TO START THE VIEW"
+            error = "PREPPING FINAL: DID NOT GET ENOUGH MEMBERS TO START THE VIEW"
             self.logger.warn(error)
             return (0, 0)
+
         self.send_view_change_ack(highest_seq_no, members)
         self.finalize_sent = time.time()
-        total_time_waited = 0
         list_of_finalize_view_pkts = []
-        time.sleep(self.view_timeout)
+        finalize_wait_t0 = time.time()
+        while True:
+            with self.arr_lock:
+                seen = len(set(p[TriggerViewChange].view_member_switch_id for p in self.received_start_view))
+            if seen >= len(self.active_switches) or (time.time() - finalize_wait_t0) >= self.view_timeout:
+                break
+            time.sleep(0.0001)
+
+        #time.sleep(self.view_timeout)
         self.finalize_wait_end = time.time()
 	with self.arr_lock:
             list_of_finalize_view_pkts = self.received_finalize_view
             if len(list_of_finalize_view_pkts) < self.view_member_threshold:
-                error = "DID NOT GET ENOUGH MEMBERS TO FINALIZE THE VIEW"
+                error = "FINALIZE: DID NOT GET ENOUGH MEMBERS TO FINALIZE THE VIEW"
                 self.logger.warn(error)
                 return (0,0)
 	    self.received_start_view = []
