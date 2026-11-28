@@ -1,4 +1,5 @@
 #!/bin/bash
-cd /home/mathwiz23pi/pringles/
+cd /home/corfu-vm/pringles/
+rm -rf build
 meson setup build --default-library=static && cd build
 meson compile
