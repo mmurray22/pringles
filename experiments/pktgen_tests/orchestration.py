@@ -36,6 +36,7 @@ import signal
 import subprocess
 import yaml
 import math
+import itertools  #TODO Nov 24th
 from dataclasses import dataclass, asdict, replace
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -171,10 +172,15 @@ class ExperimentConfig:
     view_change_pipe: int = 0
     trigger_wait_time: int = 5
     do_view_change: bool = False
-    payload_size: int = 100
-    acks_required: int = 1
+    do_ring_link_test: bool = False
+    do_pktgen_test: bool = True
+    seed: int = 0
+    payload_size: List[int] = None  #TODO Nov 24th: now a list of payload sizes to sweep (a single int in the TOML still works)
+    num_repeats: int = 1  #TODO Nov 24th: how many times in a row to run each (nsperpkt, payload) point
+    repo_dir: str = "/root/pringles"  #TODO Nov 24th: git repo on every switch, used to stamp each JSON with its hash
+    acks_required: int = 0 # NOTE: This needs to be quorum_of_acks - 1 because of the way the dataplane is constructed
     sde_path: str = "/root/bf-sde-9.4.0/"
-    p4_program_name: str = "viewchange"
+    p4_program_name: str = "pktgen"
     p4_program_dir: str = "/root/pringles/code/p4/pktgen_tests/full_test"
     remote_json_dir: str = "/root"
     local_results_dir: str = "/home/mic/Programming/PhD/pringles/experiments/pktgen_tests/results"
@@ -384,7 +390,8 @@ class RemoteBenchmarkOrchestrator:
             "active_switches": self.config.ring_topo,
             "physical_switch_to_logical": self.config.full_ring_topo,
             "physical_switch_id": node.switch_id,
-            "view_timeout_ms": 30,
+            "view_timeout_ms": 100,
+            "view_phase_timeout_ms": 10,
             "meta_circulate": 1,
             "out_cntrl": 1,
             "in_cntrl": 1,
@@ -404,6 +411,9 @@ class RemoteBenchmarkOrchestrator:
             "view_change_switch": self.config.view_change_switch,
             "trigger_wait_time": self.config.trigger_wait_time,
             "do_view_change": self.config.do_view_change,
+            "do_ring_link_test": self.config.do_ring_link_test,
+            "do_pktgen_test": self.config.do_pktgen_test,
+            "seed": self.config.seed,
             "payload_size": self.config.payload_size,
             "duration": self.config.duration,
             "sde_path": self.config.sde_path,
@@ -538,7 +548,7 @@ class RemoteBenchmarkOrchestrator:
                                    f"machine before trusting this run's results.")
 
     def run_experiment(self):
-        full_wait = self.config.wait_time + self.config.duration
+        full_wait = self.config.wait_time + self.config.duration + 3
         log.info(f"Phase 2: Core Execution Loop Active. Runtime: {full_wait}s")
         elapsed = 0
         while elapsed < full_wait:
@@ -548,6 +558,28 @@ class RemoteBenchmarkOrchestrator:
         log.info("Wait to collect all the JSON and LOG files...")
         time.sleep(10)
         log.info("Target execution duration met successfully.")
+
+    def _get_repo_stamp(self, node: SwitchNode):  #TODO Nov 24th
+        """Returns (git_hash, dirty) for the repo on this switch, or ("unknown", None) if git fails."""  #TODO Nov 24th
+        try:  #TODO Nov 24th
+            res = self._execute_remote_cmd(node, f"git -C {self.config.repo_dir} rev-parse HEAD && git -C {self.config.repo_dir} status --porcelain | wc -l")  #TODO Nov 24th
+            lines = res.stdout.strip().split()  #TODO Nov 24th
+            return lines[0], int(lines[1]) > 0  #TODO Nov 24th # dirty = uncommitted changes, i.e. the hash alone does not identify the code that ran
+        except Exception as e:  #TODO Nov 24th
+            NodeLoggerAdapter(logger, {'node': f"Switch-{node.switch_id}"}).warning(f"Could not read the git hash of {self.config.repo_dir}: {str(e)}")  #TODO Nov 24th
+            return "unknown", None  #TODO Nov 24th
+
+    def _stamp_json_with_repo(self, local_json: str, git_hash: str, dirty):  #TODO Nov 24th
+        """Adds git_hash / git_dirty to a downloaded results JSON."""  #TODO Nov 24th
+        try:  #TODO Nov 24th
+            with open(local_json) as f:  #TODO Nov 24th
+                data = json.load(f)  #TODO Nov 24th
+            data["git_hash"] = git_hash  #TODO Nov 24th
+            data["git_dirty"] = dirty  #TODO Nov 24th
+            with open(local_json, "w") as f:  #TODO Nov 24th
+                json.dump(data, f)  #TODO Nov 24th
+        except Exception as e:  #TODO Nov 24th
+            log.warning(f"Could not stamp {local_json} with the git hash: {str(e)}")  #TODO Nov 24th
 
     def collect_telemetry_data(self):
         log.info("Scanning for experimental performance JSON footprints to pull back from every ring member...")
@@ -569,6 +601,7 @@ class RemoteBenchmarkOrchestrator:
                 #if node.ssh_key_path:
                 #    scp_pull += ["-i", node.ssh_key_path]
 
+                git_hash, git_dirty = self._get_repo_stamp(node)  #TODO Nov 24th
                 for remote_file in target_files:
                     # test.py itself names each pipe's output distinctly (e.g.
                     # pipeN_<nsperpkt>_nsperpkt.json), so this prefix only needs to
@@ -579,6 +612,7 @@ class RemoteBenchmarkOrchestrator:
 
                     node_log.info(f"Downloading telemetry {filename} back to laptop tracking workspace...")
                     self.run_scp(node, remote_file, local_dest, True)
+                    self._stamp_json_with_repo(local_dest, git_hash, git_dirty)  #TODO Nov 24th
                     #scp_cmd = scp_pull + [f"{node.username}@{node.mgmt_ip}:{remote_file}", local_dest]
                     #subprocess.run(scp_cmd, check=True, capture_output=True, timeout=30)
 
@@ -684,6 +718,15 @@ def main():
     else:
         nsperpkt_list = config.nsperpkt
 
+    # #TODO Nov 24th: payload_size may be a list (sweep) or a single int; num_repeats runs each point that many times in a row
+    if config.payload_size is None:  #TODO Nov 24th
+        payload_list = [100]  #TODO Nov 24th
+    elif isinstance(config.payload_size, int):  #TODO Nov 24th
+        payload_list = [config.payload_size]  #TODO Nov 24th
+    else:  #TODO Nov 24th
+        payload_list = config.payload_size  #TODO Nov 24th
+    num_repeats = max(1, int(config.num_repeats))  #TODO Nov 24th
+
     run_timestamp = time.strftime("%Y%m%d_%H%M%S")
     base_results_dir = os.path.join(config.local_results_dir, run_timestamp)
     os.makedirs(base_results_dir, exist_ok=True)
@@ -725,10 +768,11 @@ def main():
 
         for current_lower_time_bound in config_for_run.ns_lower_bound_time:
             for current_recirc in config_for_run.total_recirc_ports:
-                for current_nsperpkt in nsperpkt_list:
+                for current_nsperpkt, current_payload, current_repeat in itertools.product(nsperpkt_list, payload_list, range(1, num_repeats + 1)):  #TODO Nov 24th
                     log.info(f"\n==========================================================================")
                     log.info(f" STARTING EXPERIMENT RUN (ring_size = {ring_size}, "
-                             f"recirc = {current_recirc}, nsperpkt = {current_nsperpkt})")
+                             f"recirc = {current_recirc}, nsperpkt = {current_nsperpkt}, "  #TODO Nov 24th
+                             f"payload = {current_payload}, repeat = {current_repeat}/{num_repeats})")  #TODO Nov 24th
                     log.info(f" Active ring members this run: {truncated_ring_topo}")
                     log.info(f"==========================================================================")
 
@@ -768,8 +812,16 @@ def main():
                                     f"{nodes[0].switch_id} as primary for telemetry collection purposes.")
 
                     # Instantiates orchestrator with explicit target configuration states
+                    # #TODO Nov 24th: file names do not contain the payload or the repeat, so each gets its own sub-folder
+                    # (only when there is more than one, so a single run keeps the old layout)  #TODO Nov 24th
+                    run_results_dir = base_results_dir  #TODO Nov 24th
+                    if len(payload_list) > 1:  #TODO Nov 24th
+                        run_results_dir = os.path.join(run_results_dir, f"payload_{current_payload}")  #TODO Nov 24th
+                    if num_repeats > 1:  #TODO Nov 24th
+                        run_results_dir = os.path.join(run_results_dir, f"repeat_{current_repeat}")  #TODO Nov 24th
+                    os.makedirs(run_results_dir, exist_ok=True)  #TODO Nov 24th
                     orchestrator = RemoteBenchmarkOrchestrator(
-                        config_for_run, nodes, current_nsperpkt, current_recirc, current_lower_time_bound, base_results_dir
+                        replace(config_for_run, payload_size=current_payload), nodes, current_nsperpkt, current_recirc, current_lower_time_bound, run_results_dir  #TODO Nov 24th
                     )
                     active_orchestrator = orchestrator
 
