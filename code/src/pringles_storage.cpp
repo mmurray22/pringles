@@ -175,6 +175,10 @@ void LogStorage::receiver() {
 }
 
 void LogStorage::append_server(int append_port, std::unique_ptr<Network> append_net) {
+    // Keep track of telemetry
+    uint64_t bad_pkts = 0;
+    uint64_t unsent_acks = 0;
+
     spdlog::critical("APPEND SERVER thread starting with tid = {}", gettid());
     int batch_socket = append_net->setup_batch_socket(append_port);
     if (batch_socket < 0) {
@@ -207,12 +211,18 @@ void LogStorage::append_server(int append_port, std::unique_ptr<Network> append_
          	type_hdr->type = htons(ETH_APPEND_RESP);
      	        // Get append payload TODO
 	        struct ring_append_entry* append_entry = (struct ring_append_entry*)(buf + sizeof(struct ring_type));
- 	        uint64_t sequence_no = ntohl(append_entry->g_idx);
-                char* entry = (char*)(buf + sizeof(struct ring_type) + sizeof(struct ring_append_entry));
-     	        // Actually store the entry
-                std::string string_to_store(entry); 
-                store(sequence_no, string_to_store);
-     	        max_append_idx = sequence_no;
+		uint64_t sequence_no = ((uint64_t)ntohl(append_entry->upper_g_idx) << 32) | (uint64_t)ntohl(append_entry->lower_g_idx);
+		size_t payload_offset = sizeof(struct ring_type) + sizeof(struct ring_append_entry) + sizeof(struct canary);
+
+		if (msg.msg_len < payload_offset || (uint8_t)buf[payload_offset - sizeof(struct canary)] != P4_CANARY) {
+		    bad_pkts += 1;
+		} else {
+                    char* entry = (char*)(buf + payload_offset);
+                    std::string string_to_store(entry, msg.msg_len - payload_offset); 
+                    store(sequence_no, string_to_store);
+     	            max_append_idx = sequence_no;
+		}
+
                 //spdlog::debug("The updated index is: {}, Entry: {}, Recv port: {}", max_append_idx, string_to_store, ntohs(append_entry->recv_port));
 		if (msg.msg_len > 0) {
 		    struct iovec* iovecs = append_net->get_iovecs();
@@ -225,7 +235,10 @@ void LogStorage::append_server(int append_port, std::unique_ptr<Network> append_
 	struct mmsghdr* msgs = append_net->get_msgs();
 	struct iovec* iovecs = append_net->get_iovecs();
 	spdlog::debug("Sending the batch of processed messages out!");
-        sendmmsg(rnd_send_socket, msgs, num_received, 0);
+        int num_sent = sendmmsg(rnd_send_socket, msgs, num_received, 0);
+	if (num_sent < num_received) {
+	    unsent_acks += (uint64_t)(num_received - (num_sent < 0 ? 0 : num_set))
+	}
         for (int i = 0; i < num_received; i++) {
             msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_in);
             iovecs[i].iov_len = MAX_PACKET_SIZE;
@@ -234,6 +247,7 @@ void LogStorage::append_server(int append_port, std::unique_ptr<Network> append_
     append_net->stop_batch_threads();
     close(batch_socket);
     spdlog::critical("Storage server counter: {}", append_cntr);
+    spdlog::critical("Storage bad packets: {}, unsent acks: {}", bad_pkts, unsent_acks);
 }
 
 void LogStorage::read_server() {
