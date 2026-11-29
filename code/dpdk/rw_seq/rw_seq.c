@@ -30,7 +30,7 @@
  *   recirculate until token passes           pending batch in the record ring
  *   recirculate through wait ports until     FIFO of stamped batches (bfifo)
  *     GSN <= map[latest complete iteration]
- *   ack_array + highest_*_replicated         release loop in handle_token()
+ *   ack_array + highest_*_replicated         release loop in finish_token_visit()
  *   latency_lower/higher registers           latency histogram + sums
  *   upper/lower 32-bit GSN halves            one uint64_t (wire format stays
  *                                            split; see ringworld_hdrs.h)
@@ -54,7 +54,8 @@
  *   config ............ command-line options (struct cfg)
  *   state ............. the record ring, the batch FIFO, statistics
  *   helpers ........... latency histogram, admit()
- *   handle_token() .... THE PROTOCOL: release, stamp, compute G_out
+ *   handle_token() .... THE PROTOCOL: close the batch, compute G_out (before forwarding)
+ *   finish_token_visit() release and stamp (after forwarding; CHANGE Nov 28)
  *   token TX .......... forward_token(), build_token()
  *   process_rx() ...... parse a received packet: token / append / other
  *   stats printing
@@ -448,15 +449,66 @@ static bool handle_storage_ack(struct rte_mbuf *ack_packet, struct rw_append *ap
 }
 
 /* =====================================================================
- * THE PROTOCOL — called once per token visit.
+ * THE PROTOCOL — one token visit, in two halves.
  *
- *   g_in : GSN carried by the arriving token
- *   now  : arrival time (TSC)
- *   returns g_out, the GSN the token leaves with
+ * CHANGE Nov 28 (forward-first): the per-append work no longer happens while the
+ * token waits. A visit is split so the token is forwarded after constant work:
+ *
+ *   handle_token(g_in, now)   on arrival, BEFORE forwarding: close the current
+ *                             batch (its size and records are fixed here; anything
+ *                             admitted later belongs to the next batch) and compute
+ *                             g_out. Returns g_out.
+ *   finish_token_visit()      right AFTER forwarding: release covered appends and
+ *                             stamp the closed batch (per-append work).
+ *
+ * The GSNs assigned are the same as before: they depend only on g_in and on which
+ * appends were in the batch at arrival.
  * ===================================================================== */
+
+// CHANGE Nov 28: the batch closed at arrival, handed from handle_token to finish_token_visit.
+static struct {
+    uint64_t g_in;           // GSN the token arrived with
+    uint64_t first_record;   // first record of the closed batch
+    uint64_t count;          // number of appends in the closed batch
+    uint64_t arrival_tsc;    // when the token arrived
+} closed_batch;
+
 static uint64_t handle_token(uint64_t g_in, uint64_t now)
 {
     last_covered_gsn = g_in;   // CHANGE Nov 28: every index <= g_in is known to all ring members
+
+    // CHANGE Nov 28: close the batch at the instant the token arrives. Moving seq_head past
+    // it means every append admitted from now on (even during finish_token_visit) starts
+    // the next batch.
+    closed_batch.g_in = g_in;
+    closed_batch.first_record = seq_head;
+    closed_batch.count = n_admitted - seq_head;
+    closed_batch.arrival_tsc = now;
+    seq_head = n_admitted;
+
+    /* Statistics: token visits, and rotation time = time since the last visit. */
+    st_tokens++;
+    if (measuring) {
+        st_tokens_win++;
+        if (last_token_tsc) {
+            st_rot_sum_win += now - last_token_tsc;
+            st_rot_n_win++;
+        }
+    }
+    last_token_tsc = now;
+
+    /* The token leaves carrying the new highest GSN (switch egress:
+     * lower_global_seq_no += temp_local_seq_no, with carry into the upper half). */
+    return g_in + closed_batch.count;
+}
+
+// CHANGE Nov 28: the per-append half of a visit, run right after the token is forwarded.
+static void finish_token_visit(void)
+{
+    const uint64_t g_in = closed_batch.g_in;
+    const uint64_t now = closed_batch.arrival_tsc;
+    const uint64_t first_record = closed_batch.first_record;
+    const uint64_t c = closed_batch.count;
 
     /*
      * Step 1: RELEASE (ack) every stamped append whose GSN <= g_in.
@@ -474,7 +526,7 @@ static uint64_t handle_token(uint64_t g_in, uint64_t now)
         struct batch *b = &bfifo[bf_head & (BATCH_FIFO_SZ - 1)];
 
         while (b->n_left > 0 && b->gsn_next <= g_in) {
-            /* Latency = admission -> ack-ready, same points the switch measures. */
+            /* Latency = admission -> ack-ready (token arrival), same points the switch measures. */
             uint64_t lat = now - rec_tsc[b->idx_next & rec_mask];
 
             // CHANGE Nov 28: emulated experiment (no replicas): ack_threshold = 0, so the append
@@ -485,7 +537,7 @@ static uint64_t handle_token(uint64_t g_in, uint64_t now)
             } else {
                 struct ack_entry *entry = &ack_table[b->gsn_next & rec_mask];
                 if (entry->gsn == b->gsn_next && entry->held_ack)
-                    forward_ack_to_client(entry, entry->held_ack, now);
+                    forward_ack_to_client(entry, entry->held_ack, rte_rdtsc());   // actual send time
             }
             if (trace_fp)
                 fprintf(trace_fp, "A,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
@@ -504,26 +556,25 @@ static uint64_t handle_token(uint64_t g_in, uint64_t now)
     }
 
     /*
-     * Step 2: STAMP the pending batch.
+     * Step 2: STAMP the batch closed at arrival.
      *
-     * The c appends admitted since the last visit get GSNs g_in+1 .. g_in+c.
-     * Their record indices are seq_head .. n_admitted-1, in the same order.
+     * Its c appends get GSNs g_in+1 .. g_in+c. Their record indices are
+     * first_record .. first_record+c-1, in the same order.
      * On the switch this is: read_local_seq_no (batch size, reset to 0), store
      * map[iteration] = G, and each append later computes G + local_seq_cntr.
      */
-    uint64_t c = n_admitted - seq_head;
     if (c > 0) {
         if (bf_tail - bf_head >= BATCH_FIFO_SZ) {
             /* Can't happen in practice: only a batch or two is ever outstanding. */
             fprintf(stderr, "FATAL: batch FIFO overflow\n");
             force_quit = true;
-            return g_in;
+            return;
         }
         // CHANGE Nov 28: send each held packet in the batch to storage with its GSN.
-        for (uint64_t record = seq_head; record < n_admitted; record++) {
+        for (uint64_t record = first_record; record < first_record + c; record++) {
             struct rte_mbuf *append_packet = record_packets[record & rec_mask];
             if (append_packet == NULL) continue;                    // generated append: no packet
-            uint64_t gsn = g_in + 1 + (record - seq_head);
+            uint64_t gsn = g_in + 1 + (record - first_record);
             struct ack_entry *entry = &ack_table[gsn & rec_mask];   // fresh ack state for gsn
             if (entry->gsn != 0 && !entry->client_notified) st_ack_slot_reused++;
             if (entry->held_ack) rte_pktmbuf_free(entry->held_ack);
@@ -539,31 +590,14 @@ static uint64_t handle_token(uint64_t g_in, uint64_t now)
         }
         struct batch *nb = &bfifo[bf_tail & (BATCH_FIFO_SZ - 1)];
         nb->gsn_next = g_in + 1;
-        nb->idx_next = seq_head;
+        nb->idx_next = first_record;
         nb->n_left   = c;
         bf_tail++;
-        seq_head = n_admitted;          /* new appends start a new pending batch */
     }
-
-    /* Step 3: the token leaves carrying the new highest GSN (switch egress:
-     * lower_global_seq_no += temp_local_seq_no, with carry into the upper half). */
-    uint64_t g_out = g_in + c;
 
     if (trace_fp)
         fprintf(trace_fp, "T,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                C.switch_id, g_in, c, g_out);
-
-    /* Statistics: token visits, and rotation time = time since the last visit. */
-    st_tokens++;
-    if (measuring) {
-        st_tokens_win++;
-        if (last_token_tsc) {
-            st_rot_sum_win += now - last_token_tsc;
-            st_rot_n_win++;
-        }
-    }
-    last_token_tsc = now;
-    return g_out;
+                C.switch_id, g_in, c, g_in + c);
 }
 
 /* =====================================================================
@@ -690,6 +724,7 @@ static bool process_rx(struct rte_mbuf *m, uint64_t now)
 
         uint64_t g_out = handle_token(g_in, now);
         forward_token(m, g_out);
+        finish_token_visit();   // CHANGE Nov 28: per-append work after the token has left
         return true;
     }
 
@@ -1067,6 +1102,7 @@ int main(int argc, char **argv)
                 if (!tok) rte_exit(EXIT_FAILURE, "cannot allocate token\n");
                 if (!t_first_token) t_first_token = now;
                 forward_token(tok, handle_token(C.seed, now));
+                finish_token_visit();   // CHANGE Nov 28
             }
             printf("injected token, seed GSN=%" PRIu64 "\n", C.seed);
         }
@@ -1090,6 +1126,7 @@ int main(int argc, char **argv)
         if (self_token) {
             if (!t_first_token) t_first_token = now;
             self_token_g = handle_token(self_token_g, now);
+            finish_token_visit();   // CHANGE Nov 28
         }
 
         /*
