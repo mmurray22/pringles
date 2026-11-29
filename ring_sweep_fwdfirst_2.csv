@@ -1,0 +1,4 @@
+ring_size,offered_total,offered_per_member,achieved_total,avg_latency_ns,mean_p50_ns,mean_p99_ns,rotation_us,max_pending,max_waiting,drops,drops_incl_shutdown,token_lost,steady_windows
+2,90000000,45000000,90000236,8534,8793,12164,6.116,1269,973,0,153585749,False,8
+2,100000000,50000000,100000000,8544,8545,12501,6.155,847,306,0,171055856,False,8
+2,110000000,55000000,110000000,9422,8439,43819,6.396,883,687,0,187787711,False,8

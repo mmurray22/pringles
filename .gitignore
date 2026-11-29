@@ -140,5 +140,7 @@ dpdk-23.11.tar.xz.*
 
 # DPDK
 dpdk-23.11/
-code/dpdk/rw_seq/*.csv
+code/dpdk/rw_seq/t1.csv
+code/dpdk/rw_seq/t2.csv
+code/dpdk/rw_seq/t3.csv
 code/dpdk/rw_seq/rw_seq
