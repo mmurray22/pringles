@@ -91,6 +91,8 @@
 
 #define GEN_BURST_MAX  64          /* max appends the generator creates per loop pass */
 #define BATCH_FIFO_SZ  (1u << 16)  /* capacity of the stamped-batch FIFO (power of 2) */
+#define MAX_SHARDS 64              // CHANGE Nov 28: max shards (--replica shard ids 0..63)
+#define MAX_REPLICAS_PER_SHARD 8   // CHANGE Nov 28: replica ids within a shard are bits of a uint8_t
 
 /* Latency histogram: 10 ns buckets below 1 ms, 1 us buckets from 1 ms to
  * 100 ms, one overflow bucket above that. Used for percentiles. */
@@ -119,6 +121,20 @@ struct cfg {
     double   idle_exit_s;     /* exit after this long with no RX (pcap tests); 0 = off */
     uint32_t rec_cap_log2;    /* record ring capacity = 2^this appends */
     const char *trace_path;   /* if set, write a per-event trace for check_trace.py */
+    // CHANGE Nov 28: storage shards. An append with log index gsn goes to every replica of
+    // shard (gsn % num_shards). If no replicas are given, the program runs the original
+    // emulated experiment. A replica's id within its shard is its position in that shard.
+    struct shard {
+        struct replica {
+            struct rte_ether_addr mac;
+            rte_be32_t ip;              // network byte order, as in the IPv4 header
+            rte_be16_t port;            // network byte order, as in the UDP header
+        } replicas[MAX_REPLICAS_PER_SHARD];
+        uint32_t num_replicas;
+    } shards[MAX_SHARDS];
+    uint32_t num_shards;
+    uint32_t quorum_size;     // CHANGE Nov 28: distinct replica acks per log index before the client is notified
+    rte_be32_t my_ip;         // CHANGE Nov 28: this sequencer's IP (source of stores and final acks)
 };
 
 static struct cfg C = {
@@ -166,6 +182,8 @@ static volatile bool force_quit;     /* set by Ctrl-C / SIGTERM, or on token los
 static bool token_lost;              /* token could not be sent: ring is broken */
 
 static uint64_t *rec_tsc;            /* admission timestamp per append (ring buffer) */
+static struct rte_mbuf **record_packets; // CHANGE Nov 28: held append packet per record (NULL = generated, no packet)
+static struct rte_mempool *packet_pool;  // CHANGE Nov 28: needed to make per-replica copies
 static uint64_t  rec_mask;           /* ring size - 1 */
 static uint64_t  n_admitted;         /* total appends admitted so far */
 static uint64_t  seq_head;           /* first record not yet stamped */
@@ -185,6 +203,29 @@ static uint64_t st_drops_full;       /* appends dropped: record ring full */
 static uint64_t st_rx_other;         /* received packets that were neither token nor append */
 static uint64_t st_bad_canary;       /* tokens/appends rejected for a wrong canary byte */
 static uint64_t st_tx_fail;          /* token transmissions that failed (ring stalls!) */
+static uint64_t st_storage_send_drops; // CHANGE Nov 28: append copies not sent (copy failed or TX queue full)
+
+// CHANGE Nov 28: per-log-index ack state, the {log_idx -> set_of_storage_server_ids} map.
+// Indexed by gsn & rec_mask; the stored gsn tells whether a slot belongs to the index looked up.
+// A replica id is its position within the shard (bit r of replica_set).
+struct ack_entry {
+    uint64_t gsn;                       // log index this slot belongs to (0 = unused)
+    uint64_t admission_tsc;             // when the append was admitted (for latency)
+    struct rte_ether_addr client_mac;   // where the final ack goes (append's source MAC)
+    rte_be32_t client_ip;               // append's source IP
+    rte_be16_t client_port;             // append's UDP source port
+    rte_be16_t sequencer_port;          // UDP port the client sent the append to
+    uint8_t  replica_set;               // replicas that have acked (bitmask)
+    bool     client_notified;           // the quorum-reaching ack was forwarded
+    struct rte_mbuf *held_ack;          // quorum reached before the ring covered gsn: wait here
+};
+static struct ack_entry *ack_table;     // CHANGE Nov 28
+static uint64_t last_covered_gsn;       // CHANGE Nov 28: g_in of the latest token visit; gsn <= this
+                                        // means every ring member knows gsn was assigned
+static uint64_t st_acks_dropped;        // CHANGE Nov 28: duplicate acks, or acks after the quorum
+static uint64_t st_acks_unknown;        // CHANGE Nov 28: acks for a log index with no ack state here
+static uint64_t st_client_send_drops;   // CHANGE Nov 28: final acks the TX queue didn't accept
+static uint64_t st_ack_slot_reused;     // CHANGE Nov 28: ack slot overwritten while still waiting
 static uint64_t lat_sum_total;       /* sum of measured latencies, ns */
 static uint64_t lat_n_total;         /* number of measured latencies */
 static uint64_t lat_max_total;       /* worst measured latency, ns */
@@ -255,14 +296,154 @@ static uint64_t hist_pct(const uint64_t *h, uint64_t n, double p)
  * If the record ring is full (too many appends waiting), drop the append.
  * That only happens under overload; it plays the role of the switch's meter.
  */
-static inline bool admit(uint64_t now)
+static inline bool admit(uint64_t now, struct rte_mbuf *append_packet) // CHANGE Nov 28: takes the packet to hold (or NULL)
 {
     if (n_admitted - ack_head > rec_mask) {
         st_drops_full++;
         return false;
     }
     rec_tsc[n_admitted & rec_mask] = now;
+    record_packets[n_admitted & rec_mask] = append_packet; // CHANGE Nov 28: hold until the token stamps it
     n_admitted++;
+    return true;
+}
+
+// CHANGE Nov 28: header pointers of an IPv4/UDP packet (already validated on receive).
+static inline struct rte_ipv4_hdr *ipv4_header(struct rte_mbuf *packet)
+{
+    return (struct rte_ipv4_hdr *)(rte_pktmbuf_mtod(packet, uint8_t *) + sizeof(struct rte_ether_hdr));
+}
+static inline struct rte_udp_hdr *udp_header(struct rte_ipv4_hdr *ip)
+{
+    return (struct rte_udp_hdr *)((uint8_t *)ip + (ip->version_ihl & 0x0f) * 4);
+}
+
+// CHANGE Nov 28: readdress a packet at L2/L3/L4 (source = this sequencer) and fix the IPv4
+// header checksum. The UDP checksum is set to 0 (allowed for UDP over IPv4), as clients do.
+static void readdress_packet(struct rte_mbuf *packet, const struct rte_ether_addr *dst_mac,
+                             rte_be32_t dst_ip, rte_be16_t dst_port, rte_be16_t src_port)
+{
+    struct rte_ether_hdr *eth = rte_pktmbuf_mtod(packet, struct rte_ether_hdr *);
+    struct rte_ipv4_hdr *ip = ipv4_header(packet);
+    struct rte_udp_hdr *udp = udp_header(ip);
+    rte_ether_addr_copy(dst_mac, &eth->dst_addr);
+    rte_ether_addr_copy(&C.my_mac, &eth->src_addr);
+    ip->dst_addr = dst_ip;
+    ip->src_addr = C.my_ip;
+    udp->dst_port = dst_port;
+    udp->src_port = src_port;
+    udp->dgram_cksum = 0;
+    ip->hdr_checksum = 0;
+    ip->hdr_checksum = rte_ipv4_cksum(ip);
+}
+
+// CHANGE Nov 28: write the GSN and shard into a held append and send one copy to each replica
+// of shard (gsn % num_shards). Mirrors the switch: type becomes APPEND_RESP, g_idx = full GSN,
+// local_seq_cntr = 0. Copies come from the sequencer's IP, so replicas reply to the sequencer.
+static void send_append_to_storage(struct rte_mbuf *append_packet, uint64_t gsn)
+{
+    struct rte_udp_hdr *udp = udp_header(ipv4_header(append_packet));
+    struct rw_ring_type *ring_type = (struct rw_ring_type *)(udp + 1);
+    struct rw_append *append = (struct rw_append *)(ring_type + 1);
+    uint32_t shard_id = (uint32_t)(gsn % C.num_shards);
+    struct shard *shard = &C.shards[shard_id];
+    ring_type->type = htons(RW_TYPE_APPEND_RESP);
+    ring_type->shard_id = htons((uint16_t)shard_id);
+    rw_gsn_set(&append->upper_g_idx, &append->lower_g_idx, gsn);
+    append->local_seq_cntr = 0;
+    rte_be16_t src_port = udp->src_port;           // keep the client's source port
+
+    struct rte_mbuf *copies[MAX_REPLICAS_PER_SHARD];
+    uint32_t num_copies = 0;
+    for (uint32_t replica = 0; replica < shard->num_replicas; replica++) {
+        bool is_last = (replica == shard->num_replicas - 1);   // last replica gets the original
+        struct rte_mbuf *copy = is_last ? append_packet
+                                        : rte_pktmbuf_copy(append_packet, packet_pool, 0, UINT32_MAX);
+        if (copy == NULL) { st_storage_send_drops++; continue; }
+        readdress_packet(copy, &shard->replicas[replica].mac, shard->replicas[replica].ip,
+                         shard->replicas[replica].port, src_port);
+        copies[num_copies++] = copy;
+    }
+    uint16_t num_sent = rte_eth_tx_burst(C.port, 0, copies, num_copies);
+    for (uint16_t unsent = num_sent; unsent < num_copies; unsent++) {
+        rte_pktmbuf_free(copies[unsent]);
+        st_storage_send_drops++;
+    }
+}
+
+// CHANGE Nov 28: latency/throughput/tail bookkeeping for one completed append. Moved
+// unchanged out of the release loop so the storage path can reuse it.
+static void record_ack_stats(uint64_t latency_cycles, uint64_t gsn)
+{
+    if (measuring) {
+        uint64_t ns = tsc_to_ns(latency_cycles);
+        hist_add(ns);
+        st_acks_win++;
+        st_lat_sum_win += ns;
+        lat_sum_total += ns;
+        lat_n_total++;
+        if (ns > lat_max_total) lat_max_total = ns;
+    }
+    tail_gsn = gsn;     /* replicated tail moves forward */
+    have_tail = true;
+    st_acks++;
+}
+
+// CHANGE Nov 28: send the quorum-reaching ack to the client that sent the append.
+// The packet is the storage server's ack; only its addresses (and IPv4 checksum) change.
+static void forward_ack_to_client(struct ack_entry *entry, struct rte_mbuf *ack_packet, uint64_t now)
+{
+    // CHANGE Nov 28: back to the client, as a reply from the address it sent the append to.
+    readdress_packet(ack_packet, &entry->client_mac, entry->client_ip, entry->client_port,
+                     entry->sequencer_port);
+    entry->client_notified = true;
+    entry->held_ack = NULL;
+    if (rte_eth_tx_burst(C.port, 0, &ack_packet, 1) != 1) {
+        rte_pktmbuf_free(ack_packet);
+        st_client_send_drops++;
+        return;
+    }
+    record_ack_stats(now - entry->admission_tsc, entry->gsn);
+    if (trace_fp)
+        fprintf(trace_fp, "C,%u,%" PRIu64 ",%" PRIu64 "\n",
+                C.switch_id, entry->gsn, tsc_to_ns(now - entry->admission_tsc));
+}
+
+// CHANGE Nov 28: handle a StoreAck (APPEND_RESP from a replica). Returns true if the
+// packet was consumed (forwarded or held), false if the caller should free it.
+//   1. identify the replica by source IP:port; 2. add it to the index's replica set;
+//   3. the ack that brings the set to quorum_size is forwarded to the client once the
+//      ring has covered the index (gsn <= last_covered_gsn), otherwise held until the
+//      token visit that covers it. Every other ack is dropped.
+static bool handle_storage_ack(struct rte_mbuf *ack_packet, struct rw_append *append, uint64_t now)
+{
+    // CHANGE Nov 28: the replica is identified by source IP and UDP port within the shard
+    // that owns this gsn (several replicas may share a machine on different ports).
+    struct rte_ipv4_hdr *ip = ipv4_header(ack_packet);
+    struct rte_udp_hdr *udp = udp_header(ip);
+    uint64_t gsn = rw_gsn_get(append->upper_g_idx, append->lower_g_idx);
+    struct shard *shard = &C.shards[gsn % C.num_shards];
+    uint32_t replica = 0;
+    while (replica < shard->num_replicas &&
+           !(shard->replicas[replica].ip == ip->src_addr && shard->replicas[replica].port == udp->src_port))
+        replica++;
+    if (replica == shard->num_replicas) { st_rx_other++; return false; }   // not from this shard
+
+    struct ack_entry *entry = &ack_table[gsn & rec_mask];
+    if (entry->gsn != gsn) { st_acks_unknown++; return false; }
+
+    uint8_t replica_bit = (uint8_t)(1u << replica);
+    if ((entry->replica_set & replica_bit) || entry->client_notified || entry->held_ack) {
+        st_acks_dropped++;                        // duplicate, or quorum already reached
+        return false;
+    }
+    entry->replica_set |= replica_bit;
+    if ((uint32_t)__builtin_popcount(entry->replica_set) < C.quorum_size) {
+        st_acks_dropped++;                        // not yet a quorum: this ack is not forwarded
+        return false;
+    }
+    if (gsn <= last_covered_gsn) forward_ack_to_client(entry, ack_packet, now);
+    else entry->held_ack = ack_packet;            // wait for the ring to cover gsn
     return true;
 }
 
@@ -275,6 +456,8 @@ static inline bool admit(uint64_t now)
  * ===================================================================== */
 static uint64_t handle_token(uint64_t g_in, uint64_t now)
 {
+    last_covered_gsn = g_in;   // CHANGE Nov 28: every index <= g_in is known to all ring members
+
     /*
      * Step 1: RELEASE (ack) every stamped append whose GSN <= g_in.
      *
@@ -294,23 +477,19 @@ static uint64_t handle_token(uint64_t g_in, uint64_t now)
             /* Latency = admission -> ack-ready, same points the switch measures. */
             uint64_t lat = now - rec_tsc[b->idx_next & rec_mask];
 
-            if (measuring) {
-                uint64_t ns = tsc_to_ns(lat);
-                hist_add(ns);
-                st_acks_win++;
-                st_lat_sum_win += ns;
-                lat_sum_total += ns;
-                lat_n_total++;
-                if (ns > lat_max_total) lat_max_total = ns;
+            // CHANGE Nov 28: emulated experiment (no replicas): ack_threshold = 0, so the append
+            // is acked the first time it is ready. With replicas, "ready" only releases an ack
+            // that already reached quorum and was held waiting for the ring.
+            if (C.num_shards == 0) {
+                record_ack_stats(lat, b->gsn_next);
+            } else {
+                struct ack_entry *entry = &ack_table[b->gsn_next & rec_mask];
+                if (entry->gsn == b->gsn_next && entry->held_ack)
+                    forward_ack_to_client(entry, entry->held_ack, now);
             }
             if (trace_fp)
                 fprintf(trace_fp, "A,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
                         C.switch_id, b->gsn_next, b->idx_next, tsc_to_ns(lat));
-
-            /* ack_threshold = 0: the first time it is ready, it is acked. */
-            tail_gsn = b->gsn_next;     /* replicated tail moves forward */
-            have_tail = true;
-            st_acks++;
             ack_head++;                 /* its record slot can now be reused */
 
             b->gsn_next++;
@@ -339,6 +518,24 @@ static uint64_t handle_token(uint64_t g_in, uint64_t now)
             fprintf(stderr, "FATAL: batch FIFO overflow\n");
             force_quit = true;
             return g_in;
+        }
+        // CHANGE Nov 28: send each held packet in the batch to storage with its GSN.
+        for (uint64_t record = seq_head; record < n_admitted; record++) {
+            struct rte_mbuf *append_packet = record_packets[record & rec_mask];
+            if (append_packet == NULL) continue;                    // generated append: no packet
+            uint64_t gsn = g_in + 1 + (record - seq_head);
+            struct ack_entry *entry = &ack_table[gsn & rec_mask];   // fresh ack state for gsn
+            if (entry->gsn != 0 && !entry->client_notified) st_ack_slot_reused++;
+            if (entry->held_ack) rte_pktmbuf_free(entry->held_ack);
+            *entry = (struct ack_entry){ .gsn = gsn, .admission_tsc = rec_tsc[record & rec_mask] };
+            rte_ether_addr_copy(&rte_pktmbuf_mtod(append_packet, struct rte_ether_hdr *)->src_addr,
+                                &entry->client_mac);               // before copies rewrite it
+            struct rte_ipv4_hdr *client_ip_header = ipv4_header(append_packet);
+            entry->client_ip = client_ip_header->src_addr;
+            entry->client_port = udp_header(client_ip_header)->src_port;
+            entry->sequencer_port = udp_header(client_ip_header)->dst_port;
+            send_append_to_storage(append_packet, gsn);
+            record_packets[record & rec_mask] = NULL;               // ownership passed to the NIC
         }
         struct batch *nb = &bfifo[bf_tail & (BATCH_FIFO_SZ - 1)];
         nb->gsn_next = g_in + 1;
@@ -517,6 +714,18 @@ static bool process_rx(struct rte_mbuf *m, uint64_t now)
         }
         struct rw_ring_type *rt = (struct rw_ring_type *)(p + off);
 
+        // CHANGE Nov 28: StoreAcks come back as APPEND_RESP (the storage server echoes the store).
+        if (ntohs(rt->type) == RW_TYPE_APPEND_RESP && C.num_shards > 0) {
+            uint32_t need = off + sizeof(*rt) + sizeof(struct rw_append) + sizeof(struct rw_canary);
+            if (len < need) { st_rx_other++; return false; }
+            struct rw_append *append = (struct rw_append *)(rt + 1);
+            if (((struct rw_canary *)(append + 1))->magic != RW_CANARY_VALUE) {
+                st_bad_canary++;
+                return false;
+            }
+            return handle_storage_ack(m, append, now);
+        }
+
         if (ntohs(rt->type) == RW_TYPE_APPEND_PRE) {
             uint32_t need = off + sizeof(*rt) + sizeof(struct rw_append) + sizeof(struct rw_canary);
             if (len < need) {
@@ -529,8 +738,11 @@ static bool process_rx(struct rte_mbuf *m, uint64_t now)
                 st_bad_canary++;
                 return false;
             }
-            admit(now);
-            return false;   /* exp_type 2 never sends the append on, so free it */
+            // CHANGE Nov 28: with storage replicas, keep the packet (consumed) if admitted;
+            // without them (emulated experiment) free it as before.
+            bool keep_packet = (C.num_shards > 0);
+            bool admitted = admit(now, keep_packet ? m : NULL);
+            return keep_packet && admitted;
         }
     }
 
@@ -571,6 +783,11 @@ static void print_final(double measured_s)
     printf("tokens=%" PRIu64 " admitted=%" PRIu64 " acked=%" PRIu64 " drops_full=%" PRIu64
            " bad_canary=%" PRIu64 " rx_other=%" PRIu64 " tx_fail=%" PRIu64 "\n",
            st_tokens, n_admitted, st_acks, st_drops_full, st_bad_canary, st_rx_other, st_tx_fail);
+    if (C.num_shards > 0)   // CHANGE Nov 28
+        printf("shards=%u quorum=%u storage_send_drops=%" PRIu64 " acks_dropped=%" PRIu64
+               " acks_unknown=%" PRIu64 " client_send_drops=%" PRIu64 " ack_slot_reused=%" PRIu64 "\n",
+               C.num_shards, C.quorum_size, st_storage_send_drops, st_acks_dropped,
+               st_acks_unknown, st_client_send_drops, st_ack_slot_reused);
     if (have_tail)
         printf("replicated tail GSN=%" PRIu64 "\n", tail_gsn);
     if (lat_n_total) {
@@ -645,7 +862,12 @@ static void usage(const char *prog)
         "  --stats S          stats print interval (default 1)\n"
         "  --idle-exit S      exit after S seconds without RX (pcap tests)\n"
         "  --rec-cap-log2 N   record ring capacity 2^N (default 22)\n"
-        "  --trace FILE       write per-token/per-ack trace (slow; tests only)\n", prog);
+        "  --trace FILE       write per-token/per-ack trace (slow; tests only)\n"
+        // CHANGE Nov 28: storage options (normally generated from a spec file by rw_seq_launch.py)
+        "  --replica S,MAC,IP,PORT  replica of shard S (shards numbered 0..N-1); repeat per replica.\n"
+        "                     If given, each append goes to every replica of shard (gsn %% N)\n"
+        "  --quorum Q         distinct replica acks per index before the client is notified\n"
+        "  --my-ip IP         this sequencer's IP (required with --replica)\n", prog);
 }
 
 static int parse_args(int argc, char **argv)
@@ -667,6 +889,9 @@ static int parse_args(int argc, char **argv)
         {"idle-exit",    required_argument, 0, 'x'},
         {"rec-cap-log2", required_argument, 0, 'c'},
         {"trace",        required_argument, 0, 't'},
+        {"replica",      required_argument, 0, 'R'},   // CHANGE Nov 28
+        {"my-ip",        required_argument, 0, 'I'},   // CHANGE Nov 28
+        {"quorum",       required_argument, 0, 'Q'},   // CHANGE Nov 28
         {"help",         no_argument,       0, 'h'},
         {0, 0, 0, 0}};
     int o;
@@ -694,6 +919,32 @@ static int parse_args(int argc, char **argv)
         case 'x': C.idle_exit_s = atof(optarg); break;
         case 'c': C.rec_cap_log2 = (uint32_t)atoi(optarg); break;
         case 't': C.trace_path = optarg; break;
+        case 'R': {   // CHANGE Nov 28: --replica SHARD,MAC,IP,PORT
+            char mac_text[32], ip_text[32];
+            unsigned shard_id, port;
+            struct in_addr ip_address;
+            if (sscanf(optarg, "%u,%31[^,],%31[^,],%u", &shard_id, mac_text, ip_text, &port) != 4 ||
+                shard_id >= MAX_SHARDS || port > 65535 || inet_pton(AF_INET, ip_text, &ip_address) != 1) {
+                fprintf(stderr, "bad --replica '%s' (expected SHARD,MAC,IP,PORT)\n", optarg);
+                return -1;
+            }
+            struct shard *shard = &C.shards[shard_id];
+            if (shard->num_replicas == MAX_REPLICAS_PER_SHARD) return -1;
+            struct replica *replica = &shard->replicas[shard->num_replicas];
+            if (rte_ether_unformat_addr(mac_text, &replica->mac)) return -1;
+            replica->ip = ip_address.s_addr;
+            replica->port = htons((uint16_t)port);
+            shard->num_replicas++;
+            if (shard_id + 1 > C.num_shards) C.num_shards = shard_id + 1;
+            break;
+        }
+        case 'I': {   // CHANGE Nov 28
+            struct in_addr ip_address;
+            if (inet_pton(AF_INET, optarg, &ip_address) != 1) return -1;
+            C.my_ip = ip_address.s_addr;
+            break;
+        }
+        case 'Q': C.quorum_size = (uint32_t)atoi(optarg); break;   // CHANGE Nov 28
         default:  return -1;
         }
     }
@@ -702,6 +953,20 @@ static int parse_args(int argc, char **argv)
         return -1;
     }
     if (C.rec_cap_log2 < 10 || C.rec_cap_log2 > 30) return -1;
+    // CHANGE Nov 28: with replicas: shards 0..N-1 must all exist, quorum is taken as given
+    // (but must be reachable in every shard), and the sequencer needs its own IP.
+    for (uint32_t shard_id = 0; shard_id < C.num_shards; shard_id++) {
+        uint32_t size = C.shards[shard_id].num_replicas;
+        if (size == 0 || C.quorum_size == 0 || C.quorum_size > size) {
+            fprintf(stderr, "shard %u has %u replicas; --quorum (%u) must be between 1 and that\n",
+                    shard_id, size, C.quorum_size);
+            return -1;
+        }
+    }
+    if (C.num_shards > 0 && C.my_ip == 0) {
+        fprintf(stderr, "--my-ip is required with --replica\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -730,13 +995,19 @@ int main(int argc, char **argv)
     struct rte_mempool *mp = rte_pktmbuf_pool_create("MBUF_POOL", NUM_MBUFS, MBUF_CACHE, 0,
                                                      RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
     if (!mp) rte_exit(EXIT_FAILURE, "cannot create mbuf pool\n");
+    packet_pool = mp;   // CHANGE Nov 28
     if (port_init(C.port, mp) != 0) rte_exit(EXIT_FAILURE, "cannot init port %u\n", C.port);
     if (!C.have_my_mac) rte_eth_macaddr_get(C.port, &C.my_mac);
 
     /* Record ring: one timestamp per append. Ordinary memory (the NIC never touches it). */
     rec_mask = (1ull << C.rec_cap_log2) - 1;
     rec_tsc = calloc(rec_mask + 1, sizeof(uint64_t));
-    if (!rec_tsc) rte_exit(EXIT_FAILURE, "cannot allocate record ring\n");
+    record_packets = calloc(rec_mask + 1, sizeof(struct rte_mbuf *));   // CHANGE Nov 28
+    if (!rec_tsc || !record_packets) rte_exit(EXIT_FAILURE, "cannot allocate record ring\n");
+    if (C.num_shards > 0) {   // CHANGE Nov 28: ack state only exists with replicas
+        ack_table = calloc(rec_mask + 1, sizeof(struct ack_entry));
+        if (!ack_table) rte_exit(EXIT_FAILURE, "cannot allocate ack table\n");
+    }
 
     if (C.trace_path) {
         trace_fp = fopen(C.trace_path, "w");
@@ -834,7 +1105,7 @@ int main(int argc, char **argv)
             uint64_t k = due > gen_done ? due - gen_done : 0;
             if (k > GEN_BURST_MAX) k = GEN_BURST_MAX;
             for (uint64_t j = 0; j < k; j++)
-                admit(now);
+                admit(now, NULL);   // CHANGE Nov 28: generated appends have no packet
             gen_done += k;
             /* If the core can't keep up with the requested rate, don't let the
              * backlog grow forever (it would burst later and distort latency). */
@@ -867,6 +1138,8 @@ int main(int argc, char **argv)
     rte_eth_dev_stop(C.port);
     rte_eth_dev_close(C.port);   /* flushes the pcap output file in tests */
     free(rec_tsc);
+    free(record_packets);   // CHANGE Nov 28 (held packets are released with the mempool)
+    free(ack_table);        // CHANGE Nov 28
     rte_eal_cleanup();
 
     /* Nonzero exit status so experiment scripts notice the failed run. */
