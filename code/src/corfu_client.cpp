@@ -364,8 +364,7 @@ uint32_t CorfuClient::append(const std::string& entry) {
         std::vector<std::vector<uint64_t>> send_machines = map_result.second;
 
         if (send_machines.empty()) {
-            // spdlog::critical("Append: Unable to find send machines");
-            return ERROR;
+            return "should reconfigure";
         }
 
         // mod relative log pos, even = first machine, odd = second machine
@@ -390,7 +389,7 @@ uint32_t CorfuClient::append(const std::string& entry) {
             // Only need to read from the map once to get the queue
             // Create packet buffer which will be sent
             std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-            corfu_append_hdr.get()->log_idx = htonl(log_idx);
+            corfu_append_hdr.get()->log_idx = htonl(relative_log_pos);
             corfu_append_hdr.get()->curr_epoch = htonl(curr_epoch);
             corfu_append_hdr.get()->entry_size = htonl(payload_size);
             memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_hdr);
@@ -490,7 +489,7 @@ std::string CorfuClient::read(uint64_t log_idx) {
     std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
     
     corfu_hdr.get()->proto_type = htons(CORFU_READ_PROTO_TYPE);
-    corfu_append_hdr.get()->log_idx = htonl(log_idx);
+    corfu_append_hdr.get()->log_idx = htonl(relative_log_pos);
     corfu_append_hdr.get()->curr_epoch = htonl(curr_epoch);
 
     memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_hdr);
@@ -500,7 +499,7 @@ std::string CorfuClient::read(uint64_t log_idx) {
         std::move(packet), 
         allocated_packet_size,
         storage_ips[send_machines[machine].back()],
-        std::to_string(recv_port)
+        stor_recv_port
     );
     
     char* msg = net->recv_packet();
@@ -537,12 +536,14 @@ std::string CorfuClient::read(uint64_t log_idx) {
 }
 
 uint64_t CorfuClient::fill(uint64_t idx) {
-std::string junk = "err_junk";
+    std::string junk = "err_junk";
     std::pair<uint64_t, std::vector<std::vector<uint64_t>>> map_result = map(idx);
     uint64_t relative_log_pos = map_result.first;
     std::vector<std::vector<uint64_t>> send_machines = map_result.second;
 
-    if (send_machines.empty()) return ERROR; 
+    if (send_machines.empty()) {
+        return "should reconfigure";
+    }
 
     uint64_t machine = relative_log_pos % num_m_per_extent;
     size_t size_of_hdr = get_corfu_cli_header_size();
@@ -565,7 +566,7 @@ std::string junk = "err_junk";
             std::move(packet), 
             allocated_packet_size, 
             storage_ips[sm],
-            std::to_string(recv_port)
+            stor_recv_port
         );
         
         char* msg = net->recv_packet();
@@ -625,7 +626,7 @@ bool CorfuClient::trim(uint64_t log_idx) {
             std::move(packet), 
             allocated_packet_size, 
             storage_ips[sm],
-            std::to_string(recv_port)
+            stor_recv_port
         );
         
         char* msg = net->recv_packet();
