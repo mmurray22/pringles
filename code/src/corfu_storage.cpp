@@ -56,55 +56,6 @@ CorfuStorage::~CorfuStorage() {
     // spdlog::debug("Storage thread with ssid {} joined!", ssid);
 }
 
-void CorfuStorage::error_sealed(int cid, int thread_id, std::string req_type) {
-    auto err_packet = corfu_storage_serialize_str_entry("", CORFU_SEALED_PROTO_TYPE, 0);
-    uint64_t allocated_packet_size = err_packet->length() + 1;
-    std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-    memcpy(packet.get(), err_packet->c_str(), allocated_packet_size);
-    packet[err_packet->length()] = '\0';
-
-    spdlog::info("storage {} returning err_sealed from cid {}'s {} req", ssid, cid, req_type);
-
-    net->send_client_udp_packet(
-        std::move(packet), 
-        allocated_packet_size, 
-        cli_ips[cid],
-        std::to_string(send_port + cid * max_num_threads + thread_id)
-    );
-}
-
-void CorfuStorage::error_deleted(int cid, int thread_id, std::string req_type) {
-    auto err_packet = corfu_storage_serialize_str_entry("", CORFU_DELETED_PROTO_TYPE, 0);
-    uint64_t allocated_packet_size = err_packet->length() + 1;
-    std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-    memcpy(packet.get(), err_packet->c_str(), allocated_packet_size);
-    packet[err_packet->length()] = '\0';
-
-    spdlog::info("storage {} returning err_deleted from cid {}'s {} req", ssid, cid, req_type);
-    net->send_client_udp_packet(
-        std::move(packet), 
-        allocated_packet_size, 
-        cli_ips[cid],
-        std::to_string(send_port + cid * max_num_threads + thread_id)
-    );
-}
-
-void CorfuStorage::send_ack(int cid, int thread_id, std::string req_type) {
-    auto ack_packet = corfu_storage_serialize_str_entry("", CORFU_ACK_PROTO_TYPE, 0);
-    uint64_t allocated_packet_size = ack_packet->length() + 1;
-    std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-    memcpy(packet.get(), ack_packet->c_str(), allocated_packet_size);
-    packet[ack_packet->length()] = '\0';
-
-    spdlog::info("storage {} returning ack from cid {}'s {} req", ssid, cid, req_type);
-    net->send_client_udp_packet(
-        std::move(packet), 
-        allocated_packet_size, 
-        cli_ips[cid],
-        std::to_string(send_port + cid * max_num_threads + thread_id)
-    );
-}
-
 bool CorfuStorage::store(uint64_t idx, std::string entry) {
     if (stor == StorageType::MEM_KV) {
         KVMap::accessor acc;
@@ -123,144 +74,6 @@ bool CorfuStorage::store(uint64_t idx, std::string entry) {
         spdlog::critical("Storage type is not supported!");
     }
     return false;
-}
-
-std::pair<std::string, bool> CorfuStorage::get_entry(uint64_t idx) {
-    KVMap::const_accessor acc;
-    if (kv_store.find(acc, idx)) {
-        return acc->second;
-    }
-    return std::make_pair("", true);
-}
-
-void CorfuStorage::write() {
-    // if (curr_epoch != s_epoch) {
-    //     error_sealed(cid, thread_id, "append");
-    //     return;
-    // }
-
-    // KVMap::const_accessor read_acc;
-
-    // if (!just_storage) {
-    //     bool exists = false;
-    //     {
-    //     // Safely check if the key already exists without locking the entire map
-    //         if (kv_store.find(read_acc, idx)) {
-    //             if (read_acc->second.second) { // Marked deleted
-    //                 // error_deleted(cid, thread_id, "append");
-    //             } else { // Already written
-    //                 // auto err_packet = corfu_storage_serialize_str_entry(read_acc->second.first, CORFU_WRITTEN_PROTO_TYPE, 0);
-    //                 // uint64_t allocated_packet_size = err_packet->length() + 1;
-    //                 // std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-    //                 // memcpy(packet.get(), err_packet->c_str(), allocated_packet_size);
-    //                 // packet[err_packet->length()] = '\0';
-
-    //                 // net->send_client_udp_packet(
-    //                 //     std::move(packet), 
-    //                 //     allocated_packet_size, 
-    //                 //     cli_ips[cid],
-    //                 //     std::to_string(send_port + cid * max_num_threads + thread_id)
-    //                 // );
-    //             }
-    //         }
-    //     }
-    //     if (exists) return;
-    // }
-
-    // // Address is available; insert the payload
-    // if (store(idx, entry)) {
-    //     // Atomic max update for the mark tracking high address
-    //     uint64_t current_mark = mark.load();
-    //     while (idx > current_mark && !mark.compare_exchange_weak(current_mark, idx)) {}
-
-    //     send_ack(cid, thread_id, "append");
-    // }
-}
-
-void CorfuStorage::read(corfuclient::Payload msg) {
-    int curr_epoch = msg.read().currepoch();
-    int cid = msg.clientid();
-    int thread_id = msg.threadid();
-
-    if (curr_epoch != s_epoch) {
-        error_sealed(cid, thread_id, "read");
-        return;
-    }
-
-    uint64_t idx = msg.read().idx();
-    KVMap::const_accessor acc;
-
-    // Concurrent lookup
-    if (!kv_store.find(acc, idx)) {
-        auto err_packet = corfu_storage_serialize_str_entry("", CORFU_UNWRITTEN_PROTO_TYPE, 0);
-        uint64_t allocated_packet_size = err_packet->length() + 1;
-        std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-        memcpy(packet.get(), err_packet->c_str(), allocated_packet_size);
-        packet[err_packet->length()] = '\0';
-
-        net->send_client_udp_packet(
-            std::move(packet), 
-            allocated_packet_size, 
-            cli_ips[cid],
-            std::to_string(send_port + cid * max_num_threads + thread_id)
-        );
-        return;
-    }
-
-    if (acc->second.second) { // Check deleted flag
-        error_deleted(cid, thread_id, "read");
-        return;
-    }
-
-    auto read_packet = corfu_storage_serialize_str_entry(acc->second.first, CORFU_STORE_READ_PROTO_TYPE, 0);
-    uint64_t allocated_packet_size = read_packet->length() + 1;
-    std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-    memcpy(packet.get(), read_packet->c_str(), allocated_packet_size);
-    packet[read_packet->length()] = '\0';
-
-    net->send_client_udp_packet(
-        std::move(packet), 
-        allocated_packet_size, 
-        cli_ips[cid],
-        std::to_string(send_port + cid * max_num_threads + thread_id)
-    );
-}
-
-void CorfuStorage::storage_delete(corfuclient::Payload msg) {
-    int cid = msg.clientid();
-    int thread_id = msg.threadid();
-    uint64_t idx = msg.trim().idx();
-
-    KVMap::accessor acc;
-    if (kv_store.find(acc, idx)) {
-        acc->second.second = true; // Safely mutate the entry in-place
-        send_ack(cid, thread_id, "trim");
-    }
-}
-
-void CorfuStorage::seal(corfuclient::Payload msg) {
-    // begin seal with setting new epoch value
-    if (msg.seal().currepoch() > s_epoch) {
-        s_epoch = msg.seal().currepoch();
-    }
-
-    // // respond <sealed, highaddr> with highaddr = highest locally stored page address
-    // auto sealed_packet = corfu_storage_serialize_str_entry("", CORFU_STORE_SEAL_PROTO_TYPE, mark);
-    // uint64_t allocated_packet_size = sealed_packet->length() + 1;
-    // std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-    // memcpy(packet.get(), sealed_packet->c_str(), allocated_packet_size);
-    // packet[sealed_packet->length()] = '\0';
-    // int cid = msg.clientid();
-
-    // spdlog::info("storage {} returning sealed from cid {}'s seal req", ssid, cid);
-    // net->send_client_udp_packet(
-    //     std::move(packet), 
-    //     allocated_packet_size, 
-    //     static_cast<int>(StoragePacketType::store_seal),
-    //     ETH_CLI_SEQ, 
-    //     cli_ips[cid],
-    //     std::to_string(send_port + cid)
-    // );
 }
 
 void CorfuStorage::server(int append_port, std::unique_ptr<Network> append_net, uint64_t thread_id) {
@@ -309,14 +122,11 @@ void CorfuStorage::server(int append_port, std::unique_ptr<Network> append_net, 
                 // uint32_t entry_size = ntohl(append_entry->entry_size);
                 char* entry = (char*)(buf + sizeof(struct corfu_cli_header) + sizeof(struct corfu_append));
                 std::string string_to_store(entry);
-                // write(log_idx, string_to_store);
 
                 if (store(log_idx, entry)) {
                     // Atomic max update for the mark tracking high address
                     uint64_t current_mark = mark.load();
                     while (log_idx > current_mark && !mark.compare_exchange_weak(current_mark, log_idx)) {}
-
-                    // send_ack(cid, thread_id, "append");
 
                     size_t size_of_hdr = get_corfu_storage_header_size();
                     uint64_t allocated_packet_size = size_of_hdr + 1;
@@ -422,5 +232,5 @@ std::string CorfuStorage::get(uint64_t /*idx*/) {
 void CorfuStorage::wait_to_finish() {
     std::chrono::seconds sleep_duration(max_duration);
     std::this_thread::sleep_for(sleep_duration);
-    end_thread = true;
+    terminate = true;
 }

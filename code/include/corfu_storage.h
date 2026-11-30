@@ -34,13 +34,6 @@ class CorfuStorage {
         CorfuStorage(uint64_t ssid, std::string input_file);
         ~CorfuStorage();
 
-        // response functions for when the server receives certain packets over the network
-        // used as helpers in the server function
-        void read(corfuclient::Payload msg);
-        void write();
-        void storage_delete(corfuclient::Payload msg);
-        void seal(corfuclient::Payload msg);
-
         uint64_t ssid = 0;  // storage server ID
         int64_t s_epoch = 0;  // current epoch
         std::atomic<uint64_t> mark{0};  // highest written address
@@ -52,11 +45,6 @@ class CorfuStorage {
         std::atomic<uint64_t> curr_idx;
 
     private:
-        void error_sealed(int cid, int thread_id, std::string req_type);
-        void error_deleted(int cid, int thread_id, std::string req_type);
-        void send_ack(int cid, int thread_id, std::string req_type);
-        std::pair<std::string, bool> get_entry(uint64_t idx);
-
         void server(int append_port, std::unique_ptr<Network> append_net, uint64_t thread_id);
         
         std::thread storage_thread;

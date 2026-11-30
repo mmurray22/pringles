@@ -364,7 +364,7 @@ uint32_t CorfuClient::append(const std::string& entry) {
         std::vector<std::vector<uint64_t>> send_machines = map_result.second;
 
         if (send_machines.empty()) {
-            return "should reconfigure";
+            return ERROR;
         }
 
         // mod relative log pos, even = first machine, odd = second machine
@@ -542,7 +542,7 @@ uint64_t CorfuClient::fill(uint64_t idx) {
     std::vector<std::vector<uint64_t>> send_machines = map_result.second;
 
     if (send_machines.empty()) {
-        return "should reconfigure";
+        return ERROR;
     }
 
     uint64_t machine = relative_log_pos % num_m_per_extent;
