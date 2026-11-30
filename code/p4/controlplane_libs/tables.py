@@ -539,7 +539,7 @@ class P4Tables:
                                                  gc.KeyTuple('meta.view_hops', 0)])],
                         [table_routing.make_data(action_name="MyIngress{}.send_to".format(pipe_idx), data_field_list_in=[gc.DataTuple(name="port", val=port)])])
    
-    def setup_cpu_dummy(self, pipe_idx, cpu_port):
+    def setup_sharding(self, pipe_idx, shard_to_port):
         table_routing = self.bfrt_info.table_get("MyIngress{}.routing".format(pipe_idx))
         table_routing.info.key_field_annotation_add("meta.next_hop", "bit<8>")
         table_routing.info.key_field_annotation_add("meta.dst_addr", "bit<32>")
@@ -552,16 +552,17 @@ class P4Tables:
                 predefined_pipe_scope=True,
                 predefined_pipe_scope_val=bfruntime_pb2.Mode.SINGLE)
 
-        # Recirculating appends for sequencing
-        table_routing.entry_add(
-                self.pipe_targets[pipe_idx],
-                [table_routing.make_key([gc.KeyTuple('meta.next_hop', 0),
-                                         gc.KeyTuple('meta.dst_addr', 0, prefix_len=32),
-                                         gc.KeyTuple('meta.recirc_port_type', 0), # Recirculation for sequencing IS type 1, Recirculation for storage IS type 2
-                                         gc.KeyTuple('meta.port_idx', 0),
-                                         gc.KeyTuple('meta.route_to_shard', 1),
-                                         gc.KeyTuple('meta.view_hops', 0)])],
-                [table_routing.make_data(action_name="MyIngress{}.send_to".format(pipe_idx), data_field_list_in=[gc.DataTuple(name="port", val=cpu_port)])])
+        # NOTE: Shard ID should only ever be '1' if there is only 1 shard
+        for shard_id, port in shard_to_port.items():
+            table_routing.entry_add(
+                    self.pipe_targets[pipe_idx],
+                    [table_routing.make_key([gc.KeyTuple('meta.next_hop', 0),
+                                             gc.KeyTuple('meta.dst_addr', 0, prefix_len=32),
+                                             gc.KeyTuple('meta.recirc_port_type', 0), # Recirculation for sequencing IS type 1, Recirculation for storage IS type 2
+                                             gc.KeyTuple('meta.port_idx', 0),
+                                             gc.KeyTuple('meta.route_to_shard', shard_id),
+                                             gc.KeyTuple('meta.view_hops', 0)])],
+                    [table_routing.make_data(action_name="MyIngress{}.send_to".format(pipe_idx), data_field_list_in=[gc.DataTuple(name="port", val=port)])])
 
 
     def setup_recirculation_routing(self, ports, pipe_idx, port_type):
@@ -648,7 +649,6 @@ class P4Tables:
                 predefined_pipe_scope=True,
                 predefined_pipe_scope_val=bfruntime_pb2.Mode.SINGLE)
 
-        # Recirculation while waiting for acknowledgements??? TODO
         # Sending appends to shards TODO
         # Sending reads to the shards TODO
         # Sending appends to all the subscribers TODO

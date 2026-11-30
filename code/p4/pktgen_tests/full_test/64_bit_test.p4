@@ -767,7 +767,6 @@ control MyIngress0(inout headers hdr,
         ig_tm_md.ucast_egress_port = port;
         hdr.ethernet.src = hdr.ethernet.dst;
         hdr.ethernet.dst = dst_addr;
-        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
     }
     action send_to(egress_spec_t port) { // This does: circulate, wait, cntrl, and subscribe to self
         ig_tm_md.ucast_egress_port = port;
@@ -1730,7 +1729,6 @@ control MyIngress1(inout headers hdr,
         ig_tm_md.ucast_egress_port = port;
         hdr.ethernet.src = hdr.ethernet.dst;
         hdr.ethernet.dst = dst_addr;
-        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
     }
     action send_to(egress_spec_t port) { // This does: circulate, wait, cntrl, and subscribe to self
         ig_tm_md.ucast_egress_port = port;

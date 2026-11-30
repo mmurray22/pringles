@@ -838,6 +838,7 @@ class ViewChangeTest(BfRuntimeTest):
         self.seed = data['seed']
 
         active_switches = data['active_switches']
+        shards_to_ports = data['shards_to_ports']
 
         portSetup = PortSetup() 
         portSetup.initialize_ports(bfrt_info, logger) 
@@ -976,9 +977,9 @@ class ViewChangeTest(BfRuntimeTest):
                 # Setup routing for view related traffic
                 p4Tables.setup_view_routing(physical_ports, pipe_idx, port_to_pipe_0, physical_switch_to_logical, cpu_port)
 
-                ## Setup routing for responding to client machines TODO needs more thought
+                ## Setup routing for responding to client machines
                 p4Tables.setup_client_routing(client_machines, pipe_idx)
-                ##p4Tables.setup_cpu_dummy(pipe_idx, cpu_port)
+                p4Tables.setup_sharding(pipe_idx, shards_to_ports)
 
                 # Egress tables
                 p4Tables.setup_check_dur_table(lower_time_bound, upper_time_bound, pipe_idx)
