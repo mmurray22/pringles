@@ -838,7 +838,7 @@ class ViewChangeTest(BfRuntimeTest):
         self.seed = data['seed']
 
         active_switches = data['active_switches']
-        shards_to_ports = data['shards_to_ports']
+
 
         portSetup = PortSetup() 
         portSetup.initialize_ports(bfrt_info, logger) 
@@ -905,6 +905,7 @@ class ViewChangeTest(BfRuntimeTest):
             pipe_idx = pipe_cfg['pipe_id']
             next_hop_port_id = pipe_cfg['next_ring_hop_id']
             switch_id = pipe_cfg['logical_switch_id']
+            shards_to_ports = pipe_cfg['shards_to_ports']
             queue_ports_pipe = []
             if pipe_idx == 0:
                 queue_ports_pipe = recirc_ports + wait_ports + [port_to_pipe_0]
