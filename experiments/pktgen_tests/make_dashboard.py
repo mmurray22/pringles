@@ -25,6 +25,9 @@ WHAT YOU GET (tabs, two levels like graphs.py)
   Ring N ... -> one tab per (ring size, nsperpkt): Throughput, Generation, Latency, Queue, Recirculations
                 (every graph has one line per (switch, pipe))
   Every graph has a checkbox "start both axes at (0, 0)" above it   (Nov 23 Dashboard updates)
+  View change-> ONE tab with everything about the view change: tables (per ring size + per repeat), view change time vs ring size,  #CHANGE Nov 28
+                detection vs ring size, a stacked phase breakdown, and one throughput timeline per (ring, repeat) with the outage shaded.  #CHANGE Nov 28
+                Needs the view_change_breakdown field of the control plane. Error bars = spread across repeats (--errbars).  #CHANGE Nov 28
 
 FILE LAYOUT (read top to bottom; every section is independent and can be edited alone)
   1. SETTINGS            constants you may want to change
@@ -286,6 +289,70 @@ def derive(run, warmup):
     cp_slope = theil_sen(tk, [CP[k] for k in kept]) if have_cp else float("nan")  # Nov 23 Dashboard updates: token visits per second
     m["loop_total"] = ratio(1.0, cp_slope) * 1e6 if have_cp and cp_slope > 0 else float("nan")  # Nov 23 Dashboard updates: us per lap, after warm-up
     run["m"] = m
+VC_KEYS = ["vc_detect", "vc_retry", "vc_decide", "vc_trig_wait", "vc_prep_fin", "vc_fin_wait", "vc_restore", "vc_token",  #CHANGE Nov 28
+           "vc_kill_token", "vc_kill_token_hi", "vc_stall_token", "vc_inject", "vc_rounds", "vc_view_change"]  #CHANGE Nov 28
+# The phases are consecutive intervals on the LEADER's host clock, so they add up to kill -> new token:  #CHANGE Nov 28
+#   detect (kill -> first stall decision) + retry (first -> last stall decision) + decide (stall -> Triggers sent)  #CHANGE Nov 28
+#   + trig_wait (-> Trigger wait over) + prep_fin (-> Finalize sent) + fin_wait (-> Finalize wait over)  #CHANGE Nov 28
+#   + restore (-> drop entry delete joined) + token (-> new token sent)  #CHANGE Nov 28
+
+
+def derive_vc(run):  #CHANGE Nov 28
+    """Fill run["m"]["vc_*"] (ms) from the leader's view_change_breakdown. Every other pipe / old file gets NaN, so the  #CHANGE Nov 28
+    aggregate helpers (which drop NaN) end up with exactly the leader's value for each repeat."""  #CHANGE Nov 28
+    nan = float("nan")  #CHANGE Nov 28
+    m = run["m"]  #CHANGE Nov 28
+    for k in VC_KEYS:  #CHANGE Nov 28
+        m[k] = nan  #CHANGE Nov 28
+    m["vc_ok"] = False  #CHANGE Nov 28
+    m["vc_failed"] = False  #CHANGE Nov 28
+    m["vc_notes"] = []  #CHANGE Nov 28
+    d = run["data"]  #CHANGE Nov 28
+    leader = (d["switch_id"] == d["view_change_leader"]) if ("switch_id" in d and "view_change_leader" in d) else None   # None = old file without the identity fields  #CHANGE Nov 28
+    if leader is False:  #CHANGE Nov 28
+        return                                                   # not the leader pipe: no view change data belongs to this file  #CHANGE Nov 28
+    b = d.get("view_change_breakdown") or {}  #CHANGE Nov 28
+    need = ["inject_start", "inject_end", "stall", "trigger_wait_end", "finalize_sent", "finalize_wait_end", "token_sent"]  #CHANGE Nov 28
+    if not all(isinstance(b.get(k), (int, float)) and b.get(k) > 0 for k in need):  #CHANGE Nov 28
+        if d.get("do_view_change") and (leader or (leader is None and "inject_end" in b)):   # the leader's file, but the view change never completed  #CHANGE Nov 28
+            m["vc_failed"] = True  #CHANGE Nov 28
+            m["vc_rounds"] = float(b.get("rounds") or 0)  #CHANGE Nov 28
+            m["vc_notes"].append("FAILED: view change did not complete (%d rounds)" % (b.get("rounds") or 0))  #CHANGE Nov 28
+            if not b:  #CHANGE Nov 28
+                m["vc_notes"].append("no breakdown at all: the maintainer thread probably crashed")  #CHANGE Nov 28
+        return  #CHANGE Nov 28
+    ms = lambda a, c: (c - a) * 1e3  #CHANGE Nov 28
+    rounds = b.get("rounds") or 1  #CHANGE Nov 28
+    stall_first = b.get("stall_first") or b["stall"]            # older files only have the LAST stall decision  #CHANGE Nov 28
+    lts = b.get("leader_trigger_sent") or 0                     # 0 / None = the leader did not send the Triggers itself  #CHANGE Nov 28
+    if lts < b["stall"]:  #CHANGE Nov 28
+        lts = 0  #CHANGE Nov 28
+        m["vc_notes"].append("leader did not send Triggers (waited on the others')")  #CHANGE Nov 28
+    t_dec = lts if lts > 0 else b["stall"]  #CHANGE Nov 28
+    rj = b.get("restore_joined") or b["finalize_wait_end"]  #CHANGE Nov 28
+    if not b.get("restore_joined"):  #CHANGE Nov 28
+        m["vc_notes"].append("no restore_joined")  #CHANGE Nov 28
+    if rounds > 1:  #CHANGE Nov 28
+        m["vc_notes"].append("%d rounds (retries)" % rounds)  #CHANGE Nov 28
+        if not b.get("stall_first"):  #CHANGE Nov 28
+            m["vc_notes"].append("no stall_first: detection includes the failed rounds")  #CHANGE Nov 28
+    m["vc_detect"] = ms(b["inject_end"], stall_first)  #CHANGE Nov 28
+    m["vc_retry"] = ms(stall_first, b["stall"])  #CHANGE Nov 28
+    m["vc_decide"] = ms(b["stall"], t_dec)  #CHANGE Nov 28
+    m["vc_trig_wait"] = ms(t_dec, b["trigger_wait_end"])  #CHANGE Nov 28
+    m["vc_prep_fin"] = ms(b["trigger_wait_end"], b["finalize_sent"])  #CHANGE Nov 28
+    m["vc_fin_wait"] = ms(b["finalize_sent"], b["finalize_wait_end"])  #CHANGE Nov 28
+    m["vc_restore"] = ms(b["finalize_wait_end"], rj)  #CHANGE Nov 28
+    m["vc_token"] = ms(rj, b["token_sent"])  #CHANGE Nov 28
+    m["vc_kill_token"] = ms(b["inject_end"], b["token_sent"])         # lower bound: the kill is somewhere between inject_start and inject_end  #CHANGE Nov 28
+    m["vc_kill_token_hi"] = ms(b["inject_start"], b["token_sent"])    # upper bound  #CHANGE Nov 28
+    m["vc_stall_token"] = ms(b["stall"], b["token_sent"])  #CHANGE Nov 28
+    m["vc_view_change"] = ms(stall_first, b["token_sent"])             # first stall decision -> new token sent (= failed rounds + stall to token)  #CHANGE Nov 28
+    m["vc_inject"] = ms(b["inject_start"], b["inject_end"])  #CHANGE Nov 28
+    m["vc_rounds"] = float(rounds)  #CHANGE Nov 28
+    if m["vc_inject"] >= 1000:  #CHANGE Nov 28
+        m["vc_notes"].append("drop-entry add did not finish within 1 s")  #CHANGE Nov 28
+    m["vc_ok"] = True  #CHANGE Nov 28
 
 
 # =====================================================================================
@@ -316,6 +383,13 @@ def fig_throughput(runs, warmup, zero):
     for r in runs:
         m = r["m"]
         add_line(fig, "%s  (avg %.3f M)" % (r["label"], m["thr"] / 1e6), m["x"], m["tput"], r["t0"], 1e-6)
+    for r in runs:                                               # the leader's pipe carries the injection / token timestamps (its host clock = this run's t0 clock)  #CHANGE Nov 28
+        b = r["data"].get("view_change_breakdown") or {}  #CHANGE Nov 28
+        if r["m"].get("vc_ok"):  #CHANGE Nov 28
+            fig.add_vrect(x0=b["inject_start"] - r["t0"], x1=b["inject_end"] - r["t0"], fillcolor="gray", opacity=0.35, line_width=0,  #CHANGE Nov 28
+                          annotation_text="kill (inject window)", annotation_position="bottom left")  #CHANGE Nov 28
+            fig.add_vrect(x0=b["inject_end"] - r["t0"], x1=b["token_sent"] - r["t0"], fillcolor="red", opacity=0.12, line_width=0,  #CHANGE Nov 28
+                          annotation_text="outage: kill to new token (leader switch clock)", annotation_position="top left")  #CHANGE Nov 28
     return fig
 
 
@@ -463,6 +537,31 @@ def fig_aggregate(groups, key, title, ylabel, scale, how, overlay_key=None):  # 
     return fig
 
 
+VC_PHASES = [("vc_detect", "detection (kill to stall decision)"), ("vc_retry", "failed-round overhead"),  #CHANGE Nov 28
+             ("vc_decide", "decision + send Triggers"), ("vc_trig_wait", "Trigger round trip / wait"),  #CHANGE Nov 28
+             ("vc_prep_fin", "prep + send Finalize"), ("vc_fin_wait", "Finalize round trip / wait"),  #CHANGE Nov 28
+             ("vc_restore", "restore join"), ("vc_token", "send new token")]  #CHANGE Nov 28
+
+
+def fig_vc_phases(groups, ns, phases=None, what="View change phases"):  #CHANGE Nov 28
+    """Stacked bars: where the time between the kill and the new token goes, per ring size (mean over repeats; error bar = spread of that phase)."""  #CHANGE Nov 28
+    fig = go.Figure()  #CHANGE Nov 28
+    fig.update_layout(title=what + ", %d ns/pkt (leader host clock)" % ns, barmode="stack", xaxis_title="ring size", yaxis_title="ms",  #CHANGE Nov 28
+                      width=FIG_WIDTH, height=FIG_HEIGHT, xaxis=dict(dtick=1), legend=dict(orientation="h", y=-0.22), margin=dict(l=60, r=20, t=60, b=40))  #CHANGE Nov 28
+    nrep = 1  #CHANGE Nov 28
+    for key, label in (phases or VC_PHASES):  #CHANGE Nov 28
+        by_ring = aggregate_stats(groups, key, "mean").get(ns, {})  #CHANGE Nov 28
+        rings = sorted(by_ring)  #CHANGE Nov 28
+        if not rings:  #CHANGE Nov 28
+            continue  #CHANGE Nov 28
+        errs = [by_ring[r][1] for r in rings]  #CHANGE Nov 28
+        nrep = max([nrep] + [by_ring[r][2] for r in rings])  #CHANGE Nov 28
+        fig.add_trace(go.Bar(x=rings, y=[by_ring[r][0] for r in rings], name=label, error_y=dict(type="data", array=errs, visible=any(e > 0 for e in errs))))  #CHANGE Nov 28
+    if nrep > 1:  #CHANGE Nov 28
+        fig.update_layout(title=what + ", %d ns/pkt (leader host clock)  [mean of %d repeats, error bars = %s]" % (ns, nrep, ERRBARS))  #CHANGE Nov 28
+    return fig  #CHANGE Nov 28
+
+
 def fig_throughput_vs_latency(groups):
     """x = total committed throughput (pipes added up), y = average latency (pipes averaged).
     One point per ring size, labelled with the ring size; one line per nsperpkt (the line connects the
@@ -562,6 +661,61 @@ def overview_table(runs, skipped, extra=""):  # Nov 23 Dashboard updates: extra 
     return "\n".join(out)
 
 
+VC_COLS = [("vc_kill_token", "kill to token (lower)"), ("vc_kill_token_hi", "kill to token (upper)"), ("vc_detect", "detection"),  #CHANGE Nov 28
+           ("vc_retry", "failed rounds"), ("vc_decide", "decision + send Triggers"), ("vc_trig_wait", "Trigger wait"),  #CHANGE Nov 28
+           ("vc_prep_fin", "prep + send Finalize"), ("vc_fin_wait", "Finalize wait"), ("vc_restore", "restore join"),  #CHANGE Nov 28
+           ("vc_token", "send token"), ("vc_stall_token", "stall to token")]  #CHANGE Nov 28
+
+
+def vc_tables_html(groups, exp_groups):  #CHANGE Nov 28
+    """Two tables: (1) per ring size, mean +/- error across repeats; (2) one row per repeat with every raw phase, lost positions and notes."""  #CHANGE Nov 28
+    stats = {k: aggregate_stats(groups, k, "mean") for k, _ in VC_COLS}  #CHANGE Nov 28
+    out = ["<h3>Per ring size: mean +/- %s across repeats (ms)</h3>" % ERRBARS,  #CHANGE Nov 28
+           "<p class='note'>All times are on the LEADER's host clock. kill to token: lower bound starts when the drop-entry add returned, "  #CHANGE Nov 28
+           "upper bound when it started (the kill happened somewhere in between). Detection is a lower bound for the same reason. "  #CHANGE Nov 28
+           "failed rounds = time between the first and the last stall decision (0 when the first round worked). "  #CHANGE Nov 28
+           "The leader pipe is the file whose switch_id equals view_change_leader (older files: the one with the injection timestamps). "  #CHANGE Nov 28
+           "A leader file WITHOUT a completed view change counts as a failed repeat: it is listed below and EXCLUDED from the means; "  #CHANGE Nov 28
+           "'completed' says how many repeats the means are based on.</p>",  #CHANGE Nov 28
+           "<table><tr>" + "".join("<th>%s</th>" % html.escape(h) for h in ["ring", "ns/pkt", "view changes completed"] + [c for _, c in VC_COLS]) + "</tr>"]  #CHANGE Nov 28
+    for (ring, ns) in sorted(groups):  #CHANGE Nov 28
+        led = [r for r in groups[(ring, ns)] if r["m"]["vc_ok"] or r["m"]["vc_failed"]]   # the leader's file of every repeat that had a view change  #CHANGE Nov 28
+        if ring == 0 or not led:  #CHANGE Nov 28
+            continue  #CHANGE Nov 28
+        cells = [ring, ns, "%d of %d" % (sum(1 for r in led if r["m"]["vc_ok"]), len(led))]  #CHANGE Nov 28
+        for k, _ in VC_COLS:  #CHANGE Nov 28
+            v = stats[k].get(ns, {}).get(ring)  #CHANGE Nov 28
+            cells.append("n/a" if v is None else ("%.1f" % v[0] if v[2] < 2 else "%.1f +/- %.1f" % (v[0], v[1])))  #CHANGE Nov 28
+        out.append("<tr>" + "".join("<td>%s</td>" % html.escape(str(c)) for c in cells) + "</tr>")  #CHANGE Nov 28
+    out.append("</table>")  #CHANGE Nov 28
+    out.append("<h3>Per repeat (ms)</h3>")  #CHANGE Nov 28
+    head = ["ring", "ns/pkt", "repeat", "rounds", "Triggers rx", "Finalize rx", "inject add"] + [c for _, c in VC_COLS] + ["lost positions", "notes"]  #CHANGE Nov 28
+    out.append("<table><tr>" + "".join("<th>%s</th>" % html.escape(h) for h in head) + "</tr>")  #CHANGE Nov 28
+    for (ring, ns, repeat), rs in sorted(exp_groups.items()):  #CHANGE Nov 28
+        if ring == 0:  #CHANGE Nov 28
+            continue  #CHANGE Nov 28
+        seqs = [r["data"].get("final_committed_seq_no") for r in rs]  #CHANGE Nov 28
+        if len(rs) == ring and None not in seqs:                 # complete group: the same lost-positions arithmetic as the sequence check  #CHANGE Nov 28
+            seed = max(r["data"].get("start_seed_seq_no", r["data"].get("seed", 0)) for r in rs)  #CHANGE Nov 28
+            lost = "{:,}".format(max(seqs) - seed - sum(r["m"]["final_commits"] for r in rs))  #CHANGE Nov 28
+        else:  #CHANGE Nov 28
+            lost = "n/a"  #CHANGE Nov 28
+        for r in rs:  #CHANGE Nov 28
+            m = r["m"]  #CHANGE Nov 28
+            if not (m["vc_ok"] or m["vc_failed"]):  #CHANGE Nov 28
+                continue  #CHANGE Nov 28
+            b = r["data"].get("view_change_breakdown") or {}  #CHANGE Nov 28
+            if m["vc_failed"]:  #CHANGE Nov 28
+                cells = [ring, ns, repeat, int(m["vc_rounds"]), b.get("rx_trigger", "n/a"), b.get("rx_finalize", "n/a"), "n/a"] + ["n/a"] * len(VC_COLS) + [lost, "; ".join(m["vc_notes"])]  #CHANGE Nov 28
+            else:  #CHANGE Nov 28
+                cells = [ring, ns, repeat, int(m["vc_rounds"]), b.get("rx_trigger", "n/a"), b.get("rx_finalize", "n/a"), "%.1f" % m["vc_inject"]]  #CHANGE Nov 28
+                cells += ["%.1f" % m[k] for k, _ in VC_COLS]  #CHANGE Nov 28
+                cells += [lost, "; ".join(m["vc_notes"])]  #CHANGE Nov 28
+            out.append("<tr>" + "".join("<td>%s</td>" % html.escape(str(c)) for c in cells) + "</tr>")  #CHANGE Nov 28
+    out.append("</table>")  #CHANGE Nov 28
+    return "\n".join(out)  #CHANGE Nov 28
+
+
 def seq_check_html(groups):  # Nov 23 Dashboard updates
     """One row per (ring, nsperpkt): final seq and commits / generated (fit) per pipe; does highest final seq - seed equal all commits?"""  # Nov 23 Dashboard updates
     head = ["ring", "ns/pkt", "repeat", "final seq per pipe", "commits / generated (fit) per pipe", "sum of commits",  # CHANGE Nov 24th: added the "repeat" column  # Nov 23 Dashboard updates
@@ -585,6 +739,8 @@ def seq_check_html(groups):  # Nov 23 Dashboard updates
             if any(r["data"].get("do_view_change") for r in rs):  # Nov 23 Dashboard updates: a view change loses the appends in flight, so some positions are reserved but never committed
                 VC_SLACK_S = 1.0  # Nov 23 Dashboard updates: seconds on top of the measured view change time for failure detection + token re-injection (0.17 s seen)
                 vc_s = max((r["data"].get("view_change_duration") or 0) for r in rs) / 1e9  # Nov 23 Dashboard updates
+                vk = [r["m"]["vc_kill_token_hi"] for r in rs if r["m"].get("vc_kill_token_hi", float("nan")) == r["m"].get("vc_kill_token_hi", float("nan"))]  #CHANGE Nov 28
+                vc_s = max(vk) / 1e3 if vk else vc_s              # host-clock kill to new token (upper bound) instead of the data-plane read  #CHANGE Nov 28
                 gen = sum(r["m"]["gen_rate"] for r in rs)  # Nov 23 Dashboard updates: positions generated per second, all pipes
                 lost = hi - total  # Nov 23 Dashboard updates
                 if lost < 0:  # Nov 23 Dashboard updates
@@ -785,6 +941,7 @@ def main():
             continue
         try:
             derive(run, args.warmup)
+            derive_vc(run)                                            # view change phases (NaN unless this is the leader's pipe)  #CHANGE Nov 28
         except Exception as e:                                   # e.g. a stalled run with all-zero counters
             skipped.append((path, "could not compute metrics (%r)" % e))
             continue
@@ -823,6 +980,22 @@ def main():
         ("Pipeline time vs ring size", fig_aggregate(groups, "pipe_time_mean", "Average pipeline time (mean over pipes)", "ns", 1.0, "mean")),  # Nov 23 Dashboard updates
         ("Control packet loop time vs ring size", fig_aggregate(groups, "loop_total", "Average control packet loop time (mean over pipes)", "us", 1.0, "mean")),  # Nov 23 Dashboard updates
     ]))
+    vc_panels = []                                               # filled here (tables + aggregate graphs) and by the ring loop below (timelines)  #CHANGE Nov 28
+    if any(r["m"]["vc_ok"] or r["m"]["vc_failed"] for r in runs):  #CHANGE Nov 28
+        vc_panels.append(("Tables", vc_tables_html(groups, exp_groups)))  #CHANGE Nov 28
+    if any(r["m"]["vc_ok"] for r in runs):  #CHANGE Nov 28
+        vc_panels.append(("View change time vs ring size", fig_aggregate(groups, "vc_kill_token", "View change time: kill to new token (leader host clock, lower bound)", "ms", 1.0, "mean")))  #CHANGE Nov 28
+        for dns in sorted({k[1] for k in groups if k[0] != 0}):  #CHANGE Nov 28
+            vc_panels.append(("Detection vs view change" + (" (%d ns/pkt)" % dns if len({k[1] for k in groups if k[0] != 0}) > 1 else ""), fig_vc_phases(groups, dns, [("vc_detect", "detection (kill to first stall decision, lower bound)"), ("vc_view_change", "view change (first stall decision to new token sent)")], "Detection vs view change")))  #CHANGE Nov 28
+        vc_panels.append(("After detection vs ring size", fig_aggregate(groups, "vc_stall_token", "Stall decision to new token (the view change proper)", "ms", 1.0, "mean")))  #CHANGE Nov 28
+        vc_panels.append(("Detection vs ring size", fig_aggregate(groups, "vc_detect", "Detection: kill to first stall decision (lower bound)", "ms", 1.0, "mean")))  #CHANGE Nov 28
+        vc_ns = sorted({k[1] for k in groups if k[0] != 0})  #CHANGE Nov 28
+        for vns in vc_ns:  #CHANGE Nov 28
+            vc_panels.append(("Phase breakdown" + (" (%d ns/pkt)" % vns if len(vc_ns) > 1 else ""), fig_vc_phases(groups, vns)))  #CHANGE Nov 28
+    if vc_panels:  #CHANGE Nov 28
+        sections.append(("viewchange", "View change", vc_panels))  #CHANGE Nov 28
+    else:  #CHANGE Nov 28
+        print("  no view change data (view_change_breakdown) in these files: no View change tab")  #CHANGE Nov 28
     for (ring, ns, repeat), rs in sorted(exp_groups.items()):  # CHANGE Nov 24th: one section per repeat (was per (ring, ns))
         note = assign_start_times(rs)                    # sets r["t0"] for every run in this section
         if note:
@@ -838,6 +1011,8 @@ def main():
         title = ("Unnamed files, %d ns/pkt" % ns) if ring == 0 else ("Ring %d, %d ns/pkt" % (ring, ns))
         if n_repeats > 1:  # CHANGE Nov 24th
             title += ", repeat %d" % repeat  # CHANGE Nov 24th: say which repeat this tab shows
+        if vc_panels and any(r["m"]["vc_ok"] for r in rs):         # same figure as this ring tab's Throughput panel (with the outage shaded), also listed under View change  #CHANGE Nov 28
+            vc_panels.append((title + ": timeline", [f for l, f in panels if l == "Throughput"][0]))  #CHANGE Nov 28
         sections.append(("ring%d_ns%d_r%d" % (ring, ns, repeat), title, panels))  # CHANGE Nov 24th: unique section id per repeat
 
     # 3) write
