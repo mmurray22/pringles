@@ -906,7 +906,7 @@ class SequencingTest(BfRuntimeTest):
                                                  '$PKTGEN_TRIGGER_TIMER_PERIODIC')]
             )
         except gc.BfruntimeRpcException as e:
-            print(e)
+            logger.info(e)
             raise e
         finally:
             pass
@@ -946,7 +946,7 @@ class SequencingTest(BfRuntimeTest):
         return reg_data_dict[register_entry_name][0]
         
 
-    def get_final_pktgen_stats(self, bfrt_info, target, duration, nsperpkt, num_recircs, pipe_id, num_pipelines, payload_size):
+    def get_final_pktgen_stats(self, bfrt_info, target, duration, nsperpkt, num_recircs, pipe_id, num_pipelines, payload_size, time_interval_ms):
         # 1. Get a reference to the counter table
         pkts = 0
         pkts_tput = 0
@@ -1008,9 +1008,9 @@ class SequencingTest(BfRuntimeTest):
         print("High Latency: {}ns and Low Latency: {}ns".format(high_lat, low_lat))
         print("Aggregate Latency: {}ns".format(total_latency_ns))
         avg_lat = 0
-        if pkts != 0:
-	    avg_lat = (total_latency_ns/float(pkts))/float(1000)
-            print("======================Average latency: {} microseconds".format((total_latency_ns/float(pkts))/float(1000)))
+        if cnt_pkts != 0:
+            avg_lat = (total_latency_ns/float(cnt_pkts))/float(1000)
+        print("======================Average latency: {} microseconds".format(avg_lat))
        
         raw_dur_reg_name = "MyIngress{}.raw_duration".format(pipe_id)
         raw_dur_lat = self.get_register_number(bfrt_info, target, raw_dur_reg_name)
@@ -1019,7 +1019,6 @@ class SequencingTest(BfRuntimeTest):
         raw_et_reg_name = "MyIngress{}.raw_elapsed_time".format(pipe_id)
         raw_et_lat = self.get_register_number(bfrt_info, target, raw_et_reg_name)
         print("Raw elapsed time: {}ns".format(raw_et_lat))
-        total_latency_ns = 0
         
         #start_ts_reg_name = "MyEgress{}.start_ts".format(pipe_id)
         #start_ts = self.get_register_number(bfrt_info, target, start_ts_reg_name)
@@ -1027,36 +1026,34 @@ class SequencingTest(BfRuntimeTest):
         #end_ts_reg_name = "MyEgress{}.end_ts".format(pipe_id)
         #end_ts = self.get_register_number(bfrt_info, target, end_ts_reg_name)
         #print("End ts: {}ns".format(end_ts))
-
-        avg_lat = 0
-        if pkts != 0:
-	    avg_lat = (total_latency_ns/float(pkts))/float(1000)
         target_dest = "/root/pipe{}_{}_nsperpkt.json".format(pipe_id, nsperpkt)
-        self.write_experiment_telemetry(target_dest, pkts, pkts_tput, total_latency_ns, avg_lat, duration, nsperpkt, num_recircs, num_pipelines, payload_size)
-     
-    def write_experiment_telemetry(self, file_path, total_pkts, throughput, total_lat, avg_lat, duration, nsperpkt, num_recircs, num_pipelines, payload_size):
         """
         Serializes benchmarking telemetry safely into a standardized JSON payload structure.
         """
         # 1. Map data directly into a standard Python dictionary layout
         telemetry_payload = {
-            "total_number_of_packets": int(total_pkts),
-            "throughput_pps": float(throughput),
-            "total_latency_ns": float(total_lat),
+            "total_number_of_packets": int(cnt_pkts),
+            "throughput_pps": float(pkts_tput),
+            "total_latency_ns": float(total_latency_ns),
             "average_latency_us": float(avg_lat),
             "nsperpkt": int(nsperpkt),
             "duration": int(duration),
-            "total_loopback": int(num_recircs),
             "num_pipelines": int(num_pipelines),
             "payload_size": int(payload_size),
-            "elapsed_time_timeseries": self.raw_et_over_time,
-            "queue_count_timeseries": self.queue_cnt_over_time,
-            "avg_lat_timeseries": self.avg_lat_over_time,
-            "true_gen_pkt_rate_timeseries": self.generate_pkts_over_time,
-            "tput_timeseries": self.tput_over_time,
-            "num_pkts_timeseries": self.pkts_over_time,
-
+            "elapsed_time_timeseries": self.raw_et_over_time[pipe_id],
+            "queue_count_timeseries": self.queue_cnt_over_time[pipe_id],
+            "avg_lat_timeseries": self.avg_lat_over_time[pipe_id],
+            "true_gen_pkt_rate_timeseries": self.generate_pkts_over_time[pipe_id],
+            "tput_timeseries": self.tput_over_time[pipe_id],
+            "num_pkts_timeseries": self.pkts_over_time[pipe_id],
+            "timestamps": self.timestamps,
+            "pipe_id": pipe_id,
+            "timeseries_interval_ms": time_interval_ms
         }
+        self.write_experiment_telemetry(target_dest, telemetry_payload)
+
+
+    def write_experiment_telemetry(self, file_path, telemetry_payload):
         
         # 2. Open and write out using a safe with context block
         try:
@@ -1155,7 +1152,20 @@ class SequencingTest(BfRuntimeTest):
         self.target0 = gc.Target(device_id=0, pipe_id=0x00)
         self.target1 = gc.Target(device_id=0, pipe_id=0x01)
         targets = [self.target0, self.target1]
+        app_id = 0
+	pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
         
+        # TODO: Collect data in dictionary format
+        self.raw_et_over_time = {0: [], 1: []}
+        self.queue_cnt_over_time = {0: [], 1: []}
+        self.avg_lat_over_time = {0: [], 1: []}
+        self.tput_over_time = {0: [], 1: []}
+        self.pkts_over_time = {0: [], 1: []}
+        self.timestamps = []
+        self.generate_pkts_over_time = {0: [], 1: []}
+        time_interval_s = .1
+        prev_num_pkts = [0, 0]
+
         if run_setup:
             loop_ports = set()
             no_loop_ports = set()
@@ -1197,7 +1207,7 @@ class SequencingTest(BfRuntimeTest):
 	        print("Number of loopback ports: {}".format(len(loopback_ports)))
                 if len(pktgen_per_pipe_port) > 64:
                     raise "Too many ports for parser to handle!"
-            	self.setup_parser_ports(targets[pipe_id], bfrt_info, pktgen_per_pipe_port, pipe_id)
+            	#self.setup_parser_ports(targets[pipe_id], bfrt_info, pktgen_per_pipe_port, pipe_id)
 
 
 	        ####################### SETUP MATCH-ACTION TABLES (this pipe) ##########################
@@ -1220,20 +1230,12 @@ class SequencingTest(BfRuntimeTest):
 
 	## Both pipes' generators are now running concurrently -- wait once for the
 	## shared experiment duration rather than once per pipe.
+
 	start_time = time.time()
-	app_id = 0
-	pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
-        
-        # TODO: Collect data in dictionary format
-        self.raw_et_over_time = []
-        self.queue_cnt_over_time = []
-        self.avg_lat_over_time = []
-        self.tput_over_time = []
-        self.pkts_over_time = []
-        self.generate_pkts_over_time = []
-        prev_num_pkts = 0
         while (time.time() - start_time) < duration:
             # verify pktgen related counters
+            curr_time = time.time() - start_time
+            self.timestamps.append(curr_time)
             for pipe_id in range(2):
                 resp = pktgen_app_cfg_table.entry_get(
                     targets[pipe_id],
@@ -1251,14 +1253,15 @@ class SequencingTest(BfRuntimeTest):
                 logger.info("Generated %d batches", batch_value)
                 pkt_value = data_dict["pkt_counter"]
                 logger.info("Generated %d packets", pkt_value)
-                logger.info("Rate of packet production is %d packets for 1 second", (pkt_value - prev_num_pkts))
-                self.generate_pkts_over_time.append(pkt_value)
-                prev_num_pkts = pkt_value
+                rate = (pkt_value - prev_num_pkts[pipe_id])/float(time_interval_s)
+                logger.info("Rate of packet production is %d packets for 1 second", rate)
+                self.generate_pkts_over_time[pipe_id].append(rate)
+                prev_num_pkts[pipe_id] = pkt_value
 
                 # measure elapsed time - note this is SPOT checks, each value is just one randomly sample packet
                 raw_et_reg_name = "MyIngress{}.raw_elapsed_time".format(pipe_id)
                 raw_et_lat = self.get_register_number(bfrt_info, targets[pipe_id], raw_et_reg_name)
-                self.raw_et_over_time.append(raw_et_lat)
+                self.raw_et_over_time[pipe_id].append(raw_et_lat)
                 print("[IN PROGRESS] Raw elapsed time: {}ns".format(raw_et_lat))
  
                 # measure total number of packets 
@@ -1268,12 +1271,13 @@ class SequencingTest(BfRuntimeTest):
 	        high_num_tot_pkts = self.get_register_number(bfrt_info, targets[pipe_id], high_tot_name)
                 pkts = (high_num_tot_pkts << 32) + low_num_tot_pkts - 1 # NOTE: the -1 is to correct for a small hack in how this tabulation is done in P4
                 curr_dur = time.time() - start_time
+                print("[IN PROGRESS] For pipe {} time elapsed is {}".format(pipe_id, curr_dur))
                 pkts_tput = pkts/float(curr_dur)
                 print("[IN PROGRESS] Upper Append Packets: {} and Lower Append Packets: {}".format(high_num_tot_pkts, low_num_tot_pkts))
 	        print("[IN PROGRESS] Total Append Packets: {}".format(pkts))
 	        print("[IN PROGRESS] Append Throughput from PIPE {}: {}".format(pipe_id, pkts_tput))
-                self.pkts_over_time.append(pkts)
-                self.tput_over_time.append(pkts_tput)
+                self.pkts_over_time[pipe_id].append(pkts)
+                self.tput_over_time[pipe_id].append(pkts_tput)
 
                 # measure average latency at this time period
                 low_lat_reg_name = "MyIngress{}.latency_lower".format(pipe_id)
@@ -1287,14 +1291,14 @@ class SequencingTest(BfRuntimeTest):
                 if pkts != 0:
 	            avg_lat = (total_latency_ns/float(pkts))/float(1000)
                     print("[IN PROGRESS] Average latency: {} microseconds".format((total_latency_ns/float(pkts))/float(1000)))
-                self.avg_lat_over_time.append(avg_lat)
+                self.avg_lat_over_time[pipe_id].append(avg_lat)
 
                 # measure queue size at this time period
                 q_name = "MyEgress{}.queue_cnt".format(pipe_id)
                 q_res = self.get_register_number(bfrt_info, targets[pipe_id], q_name)
                 print("[IN PROGRESS] Num of packets in the egress queue: {}".format(q_res))
-                self.queue_cnt_over_time.append(q_res)
-	    time.sleep(1)
+                self.queue_cnt_over_time[pipe_id].append(q_res)
+	    time.sleep(time_interval_s)
         
         num_pipelines = len(pipes_cfg)
         
@@ -1303,6 +1307,6 @@ class SequencingTest(BfRuntimeTest):
 	    tot_num_recirc_ports = pipe_cfg['total_recirc_ports']
             print("Processing pipe {} info!".format(pipe_id))
             if pipe_id == 0:
-                self.get_final_pktgen_stats(bfrt_info, self.target0, duration, nsperpkt, tot_num_recirc_ports, pipe_id, num_pipelines, payload_size)
+                self.get_final_pktgen_stats(bfrt_info, self.target0, duration, nsperpkt, tot_num_recirc_ports, pipe_id, num_pipelines, payload_size, time_interval_s*1000)
             else:
-                self.get_final_pktgen_stats(bfrt_info, self.target1, duration, nsperpkt, tot_num_recirc_ports, pipe_id, num_pipelines, payload_size)
+                self.get_final_pktgen_stats(bfrt_info, self.target1, duration, nsperpkt, tot_num_recirc_ports, pipe_id, num_pipelines, payload_size, time_interval_s*1000)

@@ -38,11 +38,11 @@ from ptf.thriftutils import *
 
 import sys
 import os
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../controlplane_libs")))
-from headers import *
-from multicast import *
-from portsetup import *
-from tables import * 
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../controlplane_libs")))
+from e2e_headers import *
+from e2e_multicast import *
+from e2e_portsetup import *
+from e2e_tables import * 
 
 
 p4_program_name = "pktgen" # TODO make parameter
@@ -57,6 +57,7 @@ pkt_gen_app_id = 1
 
 
 # Initialize the logger
+logging.basicConfig(level=logging.WARNING) # TODO
 logger = logging.getLogger('PacketGenTest')
 if not len(logger.handlers):
     logger.addHandler(logging.StreamHandler())
@@ -80,7 +81,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
         loop_ports = set()
         no_loop_ports = set()
         for pipe_cfg in pipes_cfg:
-            for port in pipe_cfg['loopback_ports']:
+            for port in pipe_cfg['recirc_ports']:
                 loop_ports.add(port)
             for port in pipe_cfg['wait_ports']:
                 loop_ports.add(port)
@@ -89,9 +90,9 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
             for port in pipe_cfg['switch_ports']:
                 no_loop_ports.add(port)
             if pipe_cfg['cntrl_port_is_loopback'] == True:
-                loop_ports.add(pipe_cfg['cntrl_port'])
+                loop_ports.add(pipe_cfg['self_cntrl_port'])
             else:
-                no_loop_ports.add(pipe_cfg['cntrl_port'])
+                no_loop_ports.add(pipe_cfg['self_cntrl_port'])
         logger.info(loop_ports)
         logger.info(no_loop_ports)
         logger.info(port_speed)
@@ -102,30 +103,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
 	    portSetup.port_setup(target, i, False, port_speed, port_fec)
 
     ###################### CONTROL PLANE RUNTIME ##############################3
-    def batch_check(self, bfrt_info, target, interface, duration):
-        #os.system("taskset -p -c 0 {}".format(os.getpid()))
-        # This creates a raw socket exactly like tcpdump
-        recv_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
-        recv_sock.bind((interface, 0))
-        logger.info("[*] Packet Gen Socket Open and Listening...")
-        # Block until 1 packet is received
-
-        start_time = time.time()
-        while (time.time() - start_time) < duration:
-	    time.sleep(1)
-            # Tofino counters usually return a dictionary with '$COUNTER_SPEC_PKTS'
-            active_batch_tbl = bfrt_info.table_get("pipe.MyIngress.active_batches")
-	    batch_val= active_batch_tbl.entry_get(
-	        target,
-	        [active_batch_tbl.make_key([gc.KeyTuple('$REGISTER_INDEX', 0)])],
-	        {"from_hw": True}
-	    )
-	    data, _ = next(batch_val)
-	    data_dict = data.to_dict()
-	    #logger.info(data_dict)
-            logger.info("Total Active Batches: {}".format(data_dict['MyIngress.active_batches.f1'][1]))
-
-    def pgen_timer_hdr_to_dmac(self, pipe_id, app_id, batch_id, packet_id):
+    def pgen_timer_hdr_to_dmac(self, pipe_id, app_id, batch_id, packet_id): #### TODO: DELETE
         """
         Given the fields of a 6-byte packet-gen header return an Ethernet MAC address
         which encodes the same values.
@@ -136,7 +114,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
                                                 batch_id & 0xFF,
                                                 packet_id >> 8,
                                                 packet_id & 0xFF)
-    def pgen_port(self, pipe_id, pipe_local_port_idx):
+    def pgen_port(self, pipe_id, pipe_local_port_idx): ###### TODO: DELETE
         """
         Given a pipe return a port in that pipe which is usable for packet
         generation.  Note that Tofino allows ports 68-71 in each pipe to be used for
@@ -147,7 +125,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
         pipe_local_port = list_pgen_ports[pipe_local_port_idx]
         return self.make_port(pipe_id, pipe_local_port)
     
-    def make_port(self, pipe, local_port):
+    def make_port(self, pipe, local_port): #### TODO : DELETE
         return (pipe << 7) | local_port
     
     def setup_timer_pkt_gen(self, bfrt_info, target, dstAddr, srcAddr, ip_addr, payload_size, in_cntrl, cpu_interface, duration, nsperpkt, pipe_id, exp_type):
@@ -175,11 +153,11 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
         logger.info("Length of the packet being sent is: {}".format(pktlen))
 
         pgen_pipe_id = pipe_id
-        src_port = self.pgen_port(pgen_pipe_id, 0)
+        src_port = self.pgen_port(pgen_pipe_id, app_id)
         # B x P to emulate 100G of client traffic
         p_count = 1 #132 #99 # packets per batch
         b_count = 1 # batch number
-        buff_offset = 144 + (0 * ((pktlen + 15) // 16) * 16) 
+        buff_offset = 144 + (app_id * ((pktlen + 15) // 16) * 16) 
         out_port = 192
         try:
             logger.info("configure forwarding table")
@@ -191,7 +169,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
                 [pktgen_port_cfg_table.make_data([gc.DataTuple('pktgen_enable', bool_val=True)])])
 
             # Configure the packet generation timer application
-            logger.info("configure pktgen application")
+            logger.info("configure pktgen application with sending rate of 1 pkt per {} nanosecond".format(nsperpkt))
             data = pktgen_app_cfg_table.make_data([gc.DataTuple('timer_nanosec', nsperpkt),
                                                    gc.DataTuple('app_enable', bool_val=False),
                                                    gc.DataTuple('pkt_len', pktlen),
@@ -440,6 +418,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
         self.generate_pkts_over_time = {0: [], 1: []}
         self.timestamps = []
         prev_num_pkts = [0, 0]
+        prev_time = [0, 0]
 
         run_setup = True
 
@@ -458,12 +437,12 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
         logger.info("[BEFORE EVERYTHING] Ingress Canary count: {}".format(cntrl_cnt))
                 
 	for pipe_cfg in pipes_cfg:
-	    loopback_ports = pipe_cfg['loopback_ports']
+	    loopback_ports = pipe_cfg['recirc_ports']
 	    wait_ports = pipe_cfg['wait_ports']
 	    ports_to_ring_members = pipe_cfg['ports_to_ring_members']
 	    tot_num_recirc_ports = pipe_cfg['total_recirc_ports']
 	    list_of_switch_ports = pipe_cfg['switch_ports']
-	    cntrl_port = pipe_cfg['cntrl_port']
+	    cntrl_port = pipe_cfg['self_cntrl_port']
             is_cntrl_pkt_loopback = pipe_cfg['cntrl_port_is_loopback']
             pipe_id = pipe_cfg['pipe_id']
 
@@ -487,59 +466,34 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
         if switch_send_cntrl:
 	    logger.info("Sending control packet!")
 	    self.send_cntrl_packet(cpu_interface, CONST_MAC_DST, CONST_MAC_SRC, in_cntrl, 0)
-        #start_time = time.time()
-        #while (time.time() - start_time) < 2:
-        #    # Get cntrl packet counter
-        #    for pipe_id in (1, 1):
-        #        cntrl_cnt_reg_name = "MyIngress{}.cntrl_counter".format(pipe_id)
-        #        cntrl_cnt = self.get_counter_number(bfrt_info, cntrl_cnt_reg_name)
-        #        logger.info("[IN PROGRESS] Control count: {}".format(cntrl_cnt))
-        #        cntrl_cnt_reg_name = "MyIngress{}.canary_no_match_counter_ig{}".format(pipe_id, pipe_id)
-        #        cntrl_cnt = self.get_counter_number(bfrt_info, cntrl_cnt_reg_name)
-        #        logger.info("[IN PROGRESS] Ingress Canary count: {}".format(cntrl_cnt))
-        #        if pipe_id == 1:
-        #            cntrl_cnt_reg_name = "MyIngress{}.true_magic_val".format(pipe_id)
-        #            cntrl_cnt = self.get_register_number(bfrt_info, targets[pipe_id], cntrl_cnt_reg_name)
-        #            logger.info("[IN PROGRESS] Canary magic value: {}".format(cntrl_cnt))
-        #            cntrl_cnt_reg_name = "MyIngress{}.pesky_ether_type".format(pipe_id)
-        #            cntrl_cnt = self.get_register_number(bfrt_info, targets[pipe_id], cntrl_cnt_reg_name)
-        #            logger.info("[IN PROGRESS] Ether type value: {}".format(cntrl_cnt))
-        #        
-        #        cntrl_cnt_reg_name = "MyEgress{}.canary_no_match_counter_eg{}".format(pipe_id, pipe_id)
-        #        cntrl_cnt = self.get_counter_number(bfrt_info, cntrl_cnt_reg_name)
-        #        logger.info("[IN PROGRESS] Egress Canary count: {}".format(cntrl_cnt))
-        #return # TODO TODO
 
         for pipe_cfg in pipes_cfg:
             pipe_id = pipe_cfg['pipe_id']
             if pipe_cfg['active_pipe']:
                 self.setup_timer_pkt_gen(bfrt_info, targets[pipe_id], CONST_MAC_DST, CONST_MAC_SRC, CONST_IP, payload_size, in_cntrl, cpu_interface, duration, nsperpkt, pipe_id, experiment_type)
 
-        time_interval_s = .1
+        time_interval_s = float(data['time_interval_ms'])/1000
         start_time = time.time()
 	while (time.time() - start_time) < duration:
-            print("=======================================================================")
+            #print("=======================================================================")
             # verify pktgen related counters
             curr_time = time.time() - start_time
             self.timestamps.append(curr_time)
             for pipe_id in range(2):
-                #cntrl_cnt_reg_name = "MyIngress{}.cntrl_counter".format(pipe_id)
-                #cntrl_cnt = self.get_counter_number(bfrt_info, cntrl_cnt_reg_name)
-                #logger.info("[IN PROGRESS] Control count: {}".format(cntrl_cnt))
                 cntrl_cnt_reg_name = "MyIngress{}.canary_no_match_counter_ig{}".format(pipe_id, pipe_id)
                 cntrl_cnt = self.get_counter_number(bfrt_info, cntrl_cnt_reg_name)
-                logger.info("[IN PROGRESS] Ingress Canary count: {}".format(cntrl_cnt))
+                #logger.info("[IN PROGRESS] Ingress {} Canary count: {}".format(pipe_id, cntrl_cnt))
                 if pipe_id == 1:
                     cntrl_cnt_reg_name = "MyIngress{}.true_magic_val".format(pipe_id)
                     cntrl_cnt = self.get_register_number(bfrt_info, targets[pipe_id], cntrl_cnt_reg_name)
-                    logger.info("[IN PROGRESS] Canary magic value: {}".format(cntrl_cnt))
+                    #logger.info("[IN PROGRESS] Canary magic value: {}".format(cntrl_cnt))
                     cntrl_cnt_reg_name = "MyIngress{}.pesky_ether_type".format(pipe_id)
                     cntrl_cnt = self.get_register_number(bfrt_info, targets[pipe_id], cntrl_cnt_reg_name)
-                    logger.info("[IN PROGRESS] Ether type value: {}".format(cntrl_cnt))
+                    #logger.info("[IN PROGRESS] Ether type value: {}".format(cntrl_cnt))
                 
                 cntrl_cnt_reg_name = "MyEgress{}.canary_no_match_counter_eg{}".format(pipe_id, pipe_id)
                 cntrl_cnt = self.get_counter_number(bfrt_info, cntrl_cnt_reg_name)
-                logger.info("[IN PROGRESS] Egress Canary count: {}".format(cntrl_cnt))
+                #logger.info("[IN PROGRESS] Egress {} Canary count: {}".format(pipe_id, cntrl_cnt))
 
                 resp = pktgen_app_cfg_table.entry_get(
                     targets[pipe_id],
@@ -552,21 +506,24 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
                 )
                 data_dict = next(resp)[0].to_dict()
                 tri_value = data_dict["trigger_counter"]
-                logger.info("Triggered %d times", tri_value)
+                #logger.info("Triggered %d times", tri_value)
                 batch_value = data_dict["batch_counter"]
-                logger.info("Generated %d batches", batch_value)
+                #logger.info("Generated %d batches", batch_value)
                 pkt_value = data_dict["pkt_counter"]
-                logger.info("Generated %d packets", pkt_value)
-                rate_pkt_prod = pkt_value - prev_num_pkts[pipe_id]
-                logger.info("Rate of packet production is %d packets for 1 second", rate_pkt_prod)
+                #logger.info("Generated %d packets", pkt_value)
+                time_elapsed = float(time.time() - prev_time[pipe_id])
+                #logger.info("Time elapsed: %f", time_elapsed)
+                rate_pkt_prod = (pkt_value - prev_num_pkts[pipe_id])/time_elapsed
+                #logger.info("Rate of packet production is %d packets for 1 second", rate_pkt_prod)
                 self.generate_pkts_over_time[pipe_id].append(rate_pkt_prod) # TODO check this
                 prev_num_pkts[pipe_id] = pkt_value
+                prev_time[pipe_id] = time.time()
 
                 # measure elapsed time - note this is SPOT checks, each value is just one randomly sample packet
                 raw_et_reg_name = "MyIngress{}.raw_elapsed_time".format(pipe_id)
                 raw_et_lat = self.get_register_number(bfrt_info, targets[pipe_id], raw_et_reg_name)
                 self.raw_et_over_time[pipe_id].append(raw_et_lat)
-                logger.info("[IN PROGRESS] Raw elapsed time: {}ns".format(raw_et_lat))
+                #logger.info("[IN PROGRESS] Raw elapsed time: {}ns".format(raw_et_lat))
  
                 # measure total number of packets 
                 tot_cnt_name = "MyIngress{}.tot_packet_counter".format(pipe_id)
@@ -579,8 +536,8 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
                 curr_dur = time.time() - start_time
                 pkts_tput = pkts/float(curr_dur)
                 #logger.info("[IN PROGRESS] Upper Append Packets: {} and Lower Append Packets: {}".format(high_num_tot_pkts, low_num_tot_pkts))
-	        logger.info("[IN PROGRESS] Total Append Packets: {}".format(pkts))
-	        logger.info("[IN PROGRESS] Append Throughput from PIPE {}: {}".format(pipe_id, pkts_tput))
+	        #logger.info("[IN PROGRESS] Total Append Packets: {}".format(pkts))
+	        #logger.info("[IN PROGRESS] Append Throughput from PIPE {}: {}".format(pipe_id, pkts_tput))
                 self.pkts_over_time[pipe_id].append(pkts)
                 self.tput_over_time[pipe_id].append(pkts_tput)
 
@@ -590,25 +547,30 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
                 low_lat = self.get_register_number(bfrt_info, targets[pipe_id], low_lat_reg_name)
                 high_lat = self.get_register_number(bfrt_info, targets[pipe_id], high_lat_reg_name)
                 total_latency_ns = (high_lat << 31) + low_lat
-                logger.info("[IN PROGRESS] High Latency: {}ns and Low Latency: {}ns".format(high_lat, low_lat))
-                logger.info("[IN PROGRESS] Aggregate Latency: {}ns".format(total_latency_ns))
+                #logger.info("[IN PROGRESS] High Latency: {}ns and Low Latency: {}ns".format(high_lat, low_lat))
+                #logger.info("[IN PROGRESS] Aggregate Latency: {}ns".format(total_latency_ns))
                 avg_lat = 0
                 if pkts != 0:
 	            avg_lat = (total_latency_ns/float(pkts))/float(1000)
-                    logger.info("[IN PROGRESS] Average latency: {} microseconds".format((total_latency_ns/float(pkts))/float(1000)))
+                    #logger.info("[IN PROGRESS] Average latency: {} microseconds".format((total_latency_ns/float(pkts))/float(1000)))
                 self.avg_lat_over_time[pipe_id].append(avg_lat)
 
                 # measure queue size at this time period
                 q_name = "MyEgress{}.queue_cnt".format(pipe_id)
                 q_res = self.get_register_number(bfrt_info, targets[pipe_id], q_name)
-                logger.info("[IN PROGRESS] Num of packets in the egress queue: {}".format(q_res))
+                #logger.info("[IN PROGRESS] Num of packets in the egress queue: {}".format(q_res))
                 self.queue_cnt_over_time[pipe_id].append(q_res)
 
                 # measure amount of time  at this time period
-                #pipe_name = "MyEgress{}.time_in_pipeline".format(pipe_id)
-                #pipe_res = self.get_register_number(bfrt_info, targets[pipe_id], pipe_name)
-                #logger.info("[IN PROGRESS] Time in the pipeline: {}".format(pipe_res))
-                #self.pipeline_time[pipe_id].append(pipe_res)
+                pipe_name = "MyEgress{}.time_in_pipeline".format(pipe_id)
+                pipe_res = self.get_register_number(bfrt_info, targets[pipe_id], pipe_name)
+                #logger.info("[IN PROGRESS] Time in the pipeline {}: {}".format(pipe_id, pipe_res))
+                self.pipeline_time[pipe_id].append(pipe_res)
+
+                # periodically checking the highest replicated sequence number
+                seq_name = "MyIngress{}.highest_replicated_seq_no".format(pipe_id)
+                seq_res = self.get_register_number(bfrt_info, targets[pipe_id], seq_name)
+                #logger.info("[IN PROGRESS] Highest replicated seq no in pipe {}: {}".format(pipe_id, seq_res))
 
                 # measure size of ack count table
                 #ack_name = "MyIngress{}.ack_array".format(pipe_id)
@@ -616,7 +578,7 @@ class PacketGenTest(BfRuntimeTest, P4Tables):
                 #logger.info("[IN PROGRESS] Number of pending acks: {}".format(ack_res))
                 #self.ack_cnt_over_time[pipe_id].append(ack_res)
 
-            print("=======================================================================")
+            #print("=======================================================================")
 	    time.sleep(time_interval_s)
         num_pipelines = len(pipes_cfg)
 

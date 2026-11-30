@@ -9,8 +9,8 @@
 #include <tna.p4>
 #endif
 
-#include "../common/headers.p4"
-#include "../common/util.p4"
+#include "../../common/headers.p4"
+#include "../../common/util.p4"
 
 
 const bit<16> TYPE_IPV4  = 0x0800;
@@ -329,6 +329,10 @@ parser MyParser(packet_in packet,
     	meta.elapse_time = 0;
 
 	transition select(standard_metadata.ingress_port) {
+	    68       : parse_pktgen_timer; // Generated packet!
+            69       : parse_pktgen_timer; // Generated packet!
+            70       : parse_pktgen_timer; // Generated packet!
+            71       : parse_pktgen_timer; // Generated packet!
             196      : parse_pktgen_timer; // Generated packet!
             197      : parse_pktgen_timer; // Generated packet!
             198      : parse_pktgen_timer; // Generated packet!
@@ -519,11 +523,11 @@ control MyIngress0(inout headers hdr,
     };
 
     /////// Acknowledgement Seq //////
-    Register<bit<32>, bit<32>>(MAX_INFLIGHT_ACKS, 0) ack_array;
+    Register<bit<32>, bit<32>>(MAX_INFLIGHT_ACKS, 1) ack_array;
     RegisterAction<bit<32>, bit<32>, bit<32>>(ack_array) check_ack = {
         void apply(inout bit<32> curr_ack_cnt, out bit<32> ack_count) {
 	    if (curr_ack_cnt == meta.ack_threshold) {
-		curr_ack_cnt = 0;
+		curr_ack_cnt = 1;
 		ack_count = 1;
 	    } else {
 		ack_count = 0;
@@ -1036,7 +1040,7 @@ control MyIngress0(inout headers hdr,
 
 	    if (hdr.append.g_idx == 0) {
 		hdr.append.cntrl_pkt_it = cntrl_pkt_it_reg;
-		assign_sn = local_seq_no_reg; //write_local_seq_no.execute(0); // Get batchOffset
+		assign_sn = local_seq_no_reg; // Get batchOffset
 	        hdr.append.g_idx = assign_sn;	    
 		zero_gsn.execute(cntrl_pkt_it_reg); // Get Global sequence number
 	    } else {
@@ -1288,11 +1292,11 @@ control MyIngress1(inout headers hdr,
     };
 
     /////// Acknowledgement Seq //////
-    Register<bit<32>, bit<32>>(MAX_INFLIGHT_ACKS, 0) ack_array;
+    Register<bit<32>, bit<32>>(MAX_INFLIGHT_ACKS, 1) ack_array;
     RegisterAction<bit<32>, bit<32>, bit<32>>(ack_array) check_ack = {
         void apply(inout bit<32> curr_ack_cnt, out bit<32> ack_count) {
 	    if (curr_ack_cnt == meta.ack_threshold) {
-		curr_ack_cnt = 0;
+		curr_ack_cnt = 1;
 		ack_count = 1;
 	    } else {
 		ack_count = 0;
@@ -2206,7 +2210,6 @@ control MyEgress1(inout headers hdr,
 	    time = meta.elapse_time;
 	}
     };
-
 
     action update_type() {
 	hdr.ring_type.type = TYPE_APPEND_RESP;
