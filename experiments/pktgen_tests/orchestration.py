@@ -188,6 +188,7 @@ class ExperimentConfig:
     exp_type: int = 1
     num_shards: int = 1
     shard_size: int = 1
+    shards_to_ports: List[List[dict]] = None  # CHANGE Nov 30: [switch_id][pipe_id] -> {shard_id: devport}, from the TOML; written into that pipe's entry in the YAML
     timeout: int = 1
 
 @dataclass
@@ -320,6 +321,14 @@ class RemoteBenchmarkOrchestrator:
             node_log.warning(f"No specific wait array mapped for switch {switch_id} pipe {pipe_id}. Defaulting to empty array.")
             active_wait_ports = []
 
+        # CHANGE Nov 30: this PIPE's {shard_id: devport} map. TOML table keys are always strings, so both sides are converted to int here: the control plane
+        # CHANGE Nov 30: hands the dict straight to setup_sharding (shard_id -> a table key, port -> an int action parameter), so it needs int keys and values.
+        if self.config.shards_to_ports and switch_id < len(self.config.shards_to_ports) and pipe_id < len(self.config.shards_to_ports[switch_id]):  # CHANGE Nov 30
+            shards_to_ports = {int(s): int(p) for s, p in self.config.shards_to_ports[switch_id][pipe_id].items()}  # CHANGE Nov 30
+        else:  # CHANGE Nov 30
+            node_log.warning(f"No shards_to_ports entry for switch {switch_id} pipe {pipe_id}. Defaulting to an empty mapping.")  # CHANGE Nov 30
+            shards_to_ports = {}  # CHANGE Nov 30
+
         if switch_id < len(self.config.ports_to_ring_members):
             active_ring_ports = self.config.ports_to_ring_members[switch_id]
         else:
@@ -334,6 +343,7 @@ class RemoteBenchmarkOrchestrator:
             "physical_ports": active_ring_ports,
             "total_recirc_ports": self.current_recirc,
             "next_ring_hop_id": next_ring_hop_id,
+            "shards_to_ports": shards_to_ports,  # CHANGE Nov 30: read by the control plane as pipe_cfg['shards_to_ports'] (already in your new control plane)
             "logical_switch_id": logical_switch_id
         }
 

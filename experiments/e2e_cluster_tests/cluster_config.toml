@@ -1,0 +1,184 @@
+# cluster_config.toml -- input of cluster_orchestration.py (1 CloudLab Tofino + 2 c6525 hosts)
+#
+# PART 1 = the same keys as orchestrator_config.toml, same meaning (they build the switch YAML exactly as before).
+# PART 2 = [cluster]: hosts, storage/client processes, their YAML templates, timing, sweep.
+# Every value marked FILL must be set before the first run; VERIFY = my best guess from the code you shared.
+
+# ------------------------------------------------------------------------------------------------------------------
+# PART 1: switch (orchestration.py keys)
+# ------------------------------------------------------------------------------------------------------------------
+ring_topo = []
+full_ring_topo = [[1, 2]]                 # one physical switch: logical 1 = pipe 0, logical 2 = pipe 1
+ring_sizes_to_test = [1, 2]
+active_switches_to_test = [[2], [2, 1]]   # ring 1 = pipe 1 only (FILL/VERIFY: pipe 1 owns the cable ports?), ring 2 = both pipes
+
+ports_to_ring_members = [[156, 148, 164, 180]]   # FILL: CloudLab Tofino devports (only switch 0 exists)
+ports_to_pipelines_per_switch = [44]             # FILL: port_to_pipe_0 on the CloudLab Tofino
+recirc_ports = [[[12], [168]]]                   # FILL/VERIFY on this chassis
+wait_ports = [[[20], [172]]]                     # FILL/VERIFY on this chassis
+switch_ports = [[[], []]]
+
+total_recirc_ports = [1]
+duration = 40              # switch run (s). Must cover client_start_delay_s + client_duration_s (the script warns otherwise)
+wait_time = 18
+ns_lower_bound_time = [0]
+ns_upper_bound_time = 65535
+time_interval_ms = 100
+jumpbox = ""               # CloudLab nodes are reachable directly; set "user@host" if you need a jump host
+primary_physical_switch_id = 0
+primary_logical_switch_id = 2
+primary_pipe_id = 1
+view_change_pipe = 1
+view_change_switch = 2
+trigger_wait_time = 5
+do_view_change = 0         # no view change in end-to-end runs
+do_ring_link_test = 0
+do_pktgen_test = 0
+seed = 0
+payload_size = [33]        # swept; 4096 needs MTU 9000 on hosts AND switch ports
+num_repeats = 3
+nsperpkt = [1]
+exp_type = 3               # 3 = regular_idx -> route_to_shard (storage). 2 = emulated storage (wait loop), no hosts needed
+num_shards = 1
+shard_size = 1             # VERIFY: replicas per shard as the data plane understands it
+acks_required = 0          # NOTE (orchestration.py): quorum_of_acks - 1. Overridden per topology below
+timeout = 2
+local_results_dir = "/home/mic/Programming/PhD/pringles/experiments/cluster_tests/results"   # FILL
+
+# ------------------------------------------------------------------------------------------------------------------
+# PART 2: hosts
+# ------------------------------------------------------------------------------------------------------------------
+[cluster]
+switches = [ { switch_id = 0, mgmt_ip = "FILL.cloudlab.us", username = "root" } ]
+local_results_dir = "/home/mic/Programming/PhD/pringles/experiments/cluster_tests/results"   # FILL (may equal the one above)
+remote_run_dir = "/tmp/pringles_run"   # per-run folder on each host: YAMLs, logs, client JSONs, nstat/ethtool snapshots
+use_sudo = true                        # CloudLab users are not root: ip/sysctl go through sudo -n
+mtu = 9000
+
+# One shared VIP for the log. Storage processes bind VIP:<their port>; clients send to VIP:<port>.
+# Until the egress (RID -> MAC, UDP port) rewrite exists, vip_mac must be the STORAGE host's data MAC.
+vip = "10.10.1.100"                    # FILL: unused address in the data subnet
+vip_mac = "FILL:storage-host-mac"
+switch_data_ip = ""                    # only if the C++ YAMLs still need switch_ip / switch_mac
+switch_data_mac = ""
+
+# Within one topology, clients and storage MUST be on different hosts (the VIP lives on the storage hosts).
+storage_bin = "/users/mic/pringles/build/pringles_storage"    # FILL: built binary on the host
+client_bin = "/users/mic/pringles/build/pringles_client"      # FILL
+storage_cmd = "{bin} {config} {stor_id}"   # VERIFY against pringles_storage main(): (yaml, storage_id)
+client_cmd = "{bin} {config}"              # VERIFY against pringles_client main()
+
+# Sweep on top of PART 1: number of client PROCESSES (offered load). Each run = fresh switch bring-up.
+client_counts = [1, 2, 4]
+client_threads = 4                     # threads per client process (= one Stats JSON each); also {threads} below
+client_duration_s = 15
+client_start_delay_s = 25              # after the switch control plane is launched (or use ready_marker)
+ready_marker = ""                      # e.g. a line test.py prints once tables are in; "" = use client_start_delay_s
+ready_timeout_s = 120
+storage_extra_s = 8                    # storage runs client_start_delay_s + client_duration_s + this, then exits by itself
+client_grace_s = 20
+
+[cluster.sysctl]
+"net.core.rmem_max" = 268435456
+"net.core.wmem_max" = 268435456
+"net.core.rmem_default" = 16777216
+"net.core.wmem_default" = 16777216
+
+[cluster.hosts.hostA]                  # clients
+mgmt_ip = "FILL-hostA.cloudlab.us"
+username = "mic"
+data_iface = "FILL"                    # the 100G port cabled to the Tofino
+data_ip = "10.10.1.1"
+data_mac = "FILL"
+
+[cluster.hosts.hostB]                  # storage
+mgmt_ip = "FILL-hostB.cloudlab.us"
+username = "mic"
+data_iface = "FILL"
+data_ip = "10.10.1.2"
+data_mac = "FILL"
+
+# ------------------------------------------------------------------------------------------------------------------
+# TOPOLOGIES: who is storage, who is client. Every name in `topologies` is run over the whole matrix
+# (pick one at the command line with --topology NAME). Hosts are re-prepared when the topology changes:
+# the VIP goes on the storage hosts and is REMOVED from every other host.
+# A topology with no clients = PKTGEN run: the switch packet generator is the client (offered load = nsperpkt).
+# Storage replies go to the pktgen packets' source IP, so pktgen_src_ip gets a static ARP entry on the storage hosts.
+# Keys allowed inside a topology: storage, clients, replicas, acks_required, pktgen_src_ip, pktgen_src_mac,
+# switch_yaml_extra (merged on top of [cluster.switch_yaml_extra]).
+# ------------------------------------------------------------------------------------------------------------------
+topologies = ["client"]                # e.g. ["client", "pktgen"]
+
+# hostA = clients, hostB = one storage replica.  Storage process = one entry; its UDP port is its replica id.
+[cluster.topology.client]
+replicas = 1
+acks_required = 0                      # quorum - 1
+clients = [ { host = "hostA", recv_port_base = 7000 } ]   # client processes go round-robin over these entries
+storage = [ { host = "hostB", port = 5001, threads = 4 } ]
+# Three replicas on hostB need the egress RID rewrite (different UDP ports behind one switch port):
+# storage = [ { host = "hostB", port = 5001, threads = 4 }, { host = "hostB", port = 5002, threads = 4 },
+#             { host = "hostB", port = 5003, threads = 4 } ]
+
+# Both hosts are ONE shard (2 replicas); the switch packet generator is the client.
+# The switch multicasts each append to the two storage ports; each copy must carry the receiving host's MAC:
+# either the egress per-port MAC rewrite, or give both data NICs the SAME MAC (vip_mac) -- see the runbook.
+[cluster.topology.pktgen]
+replicas = 2
+acks_required = 1                      # wait for both (quorum 2) -- or 0 to commit after the first ack
+pktgen_src_ip = "10.10.1.200"          # FILL: source IP the switch puts in pktgen appends (unused in the subnet)
+pktgen_src_mac = "0a:00:00:00:00:fe"   # any MAC; never starting with 02 (the egress parser reads byte 0 as pkt_type)
+storage = [ { host = "hostA", port = 5001, threads = 4 }, { host = "hostB", port = 5001, threads = 4 } ]
+clients = []
+
+# ------------------------------------------------------------------------------------------------------------------
+# YAML templates written for each process. {placeholders}: storage -> stor_id stor_port stor_threads host_data_ip iface
+# vip duration payload_size run_dir name switch_ip switch_mac ; client -> cli_id recv_port threads host_data_ip iface vip
+# stor_port duration payload_size json_name run_dir name switch_ip switch_mac.  "{x}" that formats to an integer is written
+# as an integer. Keys = utils.cpp getters (VERIFY the client ones against pringles_client's constructor).
+# ------------------------------------------------------------------------------------------------------------------
+[cluster.storage_yaml]
+log_level = 0
+socket_type = "udp"                     # VERIFY
+batch_size = 32
+batch_on = true
+batch_usec_timeout = 100
+interface = "{iface}"
+self_ip = "{vip}"                       # bind to the VIP
+stor_recv_port = "{stor_port}"
+append_store_threads = "{stor_threads}"
+shard_id = 0
+use_shard = 0
+use_streams = 0
+shard_switch_id = 0
+experiment_duration = "{duration}"
+use_switch = 1
+switch_mac = "{switch_mac}"
+switch_ip = "{switch_ip}"
+switch_recv_port = "60008"
+
+[cluster.client_yaml]
+log_level = 0
+socket_type = "udp"                     # VERIFY
+batch_size = 1
+batch_on = false
+batch_usec_timeout = 100
+interface = "{iface}"
+self_ip = "{host_data_ip}"
+switch_ip = "{vip}"                     # clients address the VIP (switch intercepts)
+switch_mac = "{switch_mac}"
+recv_port = "{recv_port}"
+stor_recv_port = "{stor_port}"
+num_client_threads = "{threads}"
+cli_id = "{cli_id}"
+json_name = "{json_name}"
+payload_size = "{payload_size}"
+experiment_duration = "{duration}"
+warm_up = 2
+cool_down = 1
+use_switch = 1
+
+# Merged into the SWITCH YAML (for test.py / tables.py once they read storage routing from it). Example shape:
+[cluster.switch_yaml_extra]
+# storage_vip = "10.10.1.100"
+# storage_replicas = [ { port = 160, rid = 1, mac = "aa:bb:cc:dd:ee:01", udp_port = 5001 } ]
+# client_ports = [ { ip = "10.10.1.1", port = 136 } ]
