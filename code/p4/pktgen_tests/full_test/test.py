@@ -147,7 +147,7 @@ class ViewChangeTest(BfRuntimeTest):
     def make_port(self, pipe, local_port): #### TODO : DELETE
         return (pipe << 7) | local_port
     
-    def setup_timer_pkt_gen(self, bfrt_info, target, dstAddr, srcAddr, ip_addr, payload_size, cpu_interface, duration, nsperpkt, pipe_id, exp_type, switch_id):
+    def setup_timer_pkt_gen(self, bfrt_info, target, dstAddr, srcAddr, ip_addr, payload_size, cpu_interface, duration, nsperpkt, pipe_id, exp_type, switch_id, src_ip=None, dport=1234, sport=5678):
         logger.info("=============== Testing Packet Generator trigger by Timer ===============")
         pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
         pktgen_pkt_buffer_table = bfrt_info.table_get("$PKTGEN_PKT_BUFFER")
@@ -160,10 +160,10 @@ class ViewChangeTest(BfRuntimeTest):
         packed_ip = socket.inet_aton(ip_addr)
         ip_int = struct.unpack("!I", packed_ip)[0]
 
-        # TODO: Arbitrary values in UDP, Append headers?
+	ip_hdr = IP(dst=ip_addr) if src_ip is None else IP(dst=ip_addr, src=src_ip)
 	p = Ether(dst=dstAddr, src=srcAddr, type=TYPE_IP)/ \
-            IP(dst=ip_addr)/ \
-            UDP(dport=1234, sport=5678)/ \
+	    ip_hdr/ \
+            UDP(dport=dport, sport=sport, chksum=0)/ \
 	    RingType(type=TYPE_APPEND_PRE, 
                      shard_id=0,
                      pipe_ts=0,
@@ -837,6 +837,14 @@ class ViewChangeTest(BfRuntimeTest):
         self.do_view_change = data['do_view_change']
         self.seed = data['seed']
 
+        self.do_pktgen = data.get('do_pktgen_test', 1)
+        pktgen_dst_mac = data.get('pktgen_dst_mac', CONST_MAC_DST)
+        pktgen_src_mac = data.get('pktgen_src_mac', CONST_MAC_SRC)
+        pktgen_dst_ip = data.get('pktgen_dst_ip', CONST_IP)
+        pktgen_src_ip = data.get('pktgen_src_ip', None)
+        pktgen_dst_port = data.get('pktgen_dst_port', 1234)
+        pktgen_src_port = data.get('pktgen_src_port', 5678)
+
         active_switches = data['active_switches']
 
 
@@ -1006,7 +1014,7 @@ class ViewChangeTest(BfRuntimeTest):
             pipe_id = pipe_cfg['pipe_id']
             switch_id = pipe_cfg['logical_switch_id']
             if pipe_cfg['active_pipe']:
-                self.setup_timer_pkt_gen(bfrt_info, targets[pipe_id], CONST_MAC_DST, CONST_MAC_SRC, CONST_IP, self.payload_size, cpu_interface, duration, nsperpkt, pipe_id, experiment_type, switch_id)
+                self.setup_timer_pkt_gen(bfrt_info, targets[pipe_id], pktgen_dst_mac, pktgen_src_mac, pktgen_dst_ip, self.payload_size, cpu_interface, duration, nsperpkt, pipe_id, experiment_type, switch_id, src_ip=pktgen_src_ip, dport=pktgen_dst_port, sport=pktgen_src_port)
         
         # Start experiment observation threads
         active_pipes = []
@@ -1076,7 +1084,10 @@ class ViewChangeTest(BfRuntimeTest):
            pipe_id = pipe_cfg['pipe_id']
            switch_id = pipe_cfg['logical_switch_id']
            if pipe_cfg['active_pipe'] and pipe_id in cntrl_is_ready:
-               self.enable_timer_pkt_gen(bfrt_info, targets[pipe_id])
+	       if self.do_pktgen:
+                   self.enable_timer_pkt_gen(bfrt_info, targets[pipe_id])
+	       else:
+		   logger.info("do_pktgen_test = 0: generator left off on pipe {}".format(pipe_id))
 
         #### WAIT FOR THE EXPERIMENT TO END ####
         active_pipe_t.join()
