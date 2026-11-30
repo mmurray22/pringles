@@ -49,6 +49,11 @@ try:
 except ImportError:
     import tomli as tomllib
 
+# ADDED Dec 1: orchestration.py / make_dashboard.py live in ../pktgen_tests (sibling of this script's folder).
+# Override with the PRINGLES_PKTGEN_TESTS environment variable if that folder moves.
+_PKTGEN_TESTS = os.environ.get("PRINGLES_PKTGEN_TESTS",
+                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pktgen_tests"))
+sys.path.insert(0, os.path.abspath(_PKTGEN_TESTS))
 import orchestration as orch
 from orchestration import (ExperimentConfig, SwitchNode, RemoteBenchmarkOrchestrator, NodeLoggerAdapter,
                            QuotedStringDumper, logger)
@@ -665,9 +670,10 @@ def main():
     for tname in c["topologies"]:
         cview = topology_view(c, tname)
         counts = [0] if cview["pktgen_mode"] else cview["client_counts"]   # pktgen runs sweep nsperpkt instead
+        ns_list = as_list(cview.get("nsperpkt"), nsperpkt_list)            # ADDED Dec 1: per-topology nsperpkt override
         for idx, ring_size in enumerate(config.ring_sizes_to_test):
             for lb, rc, ns, pay, ncli, rep in itertools.product(config.ns_lower_bound_time, config.total_recirc_ports,
-                                                                 nsperpkt_list, payload_list, counts,
+                                                                 ns_list, payload_list, counts,
                                                                  range(1, num_repeats + 1)):
                 matrix.append(dict(topo=tname, idx=idx, ring_size=ring_size, lower_bound=lb, recirc=rc, nsperpkt=ns,
                                    payload=pay, clients=ncli, repeat=rep))
@@ -697,7 +703,8 @@ def main():
         cview = topology_view(c, m["topo"])
         ring_topo = config.active_switches_to_test[m["idx"]]
         cfg = replace(config, ring_topo=ring_topo, payload_size=m["payload"],
-                      acks_required=cview.get("acks_required", config.acks_required))
+                      acks_required=cview.get("acks_required", config.acks_required),
+                      do_pktgen_test=cview.get("do_pktgen_test", config.do_pktgen_test))   # ADDED Dec 1: per topology
         n_phys = max(1, -(-m["ring_size"] // 2))
         nodes = [SwitchNode(switch_id=s["switch_id"], mgmt_ip=s["mgmt_ip"], username=s["username"],
                             ssh_key_path=s.get("ssh_key_path"), is_primary=(s["switch_id"] == cfg.primary_physical_switch_id))
