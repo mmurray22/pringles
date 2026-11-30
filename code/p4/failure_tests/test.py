@@ -62,6 +62,9 @@ TYPE_TAIL = 0x0840
 TYPE_SUB = 0x0850
 TYPE_SUB_RESP = 0x0851
 TYPE_CONTROL = 0x0820; 
+TYPE_TIMEOUT = 0x0825; 
+TYPE_VIEW = 0x0830; 
+TYPE_FINAL_VIEW = 0x0831; 
 TYPE_CONTROL_CHECK = 0x0880; 
 TYPE_HELLO = 0x0888;
 TYPE_MULTICAST = 0x0890
@@ -80,6 +83,8 @@ class Cntrl(Packet):
     fields_desc = [ BitField("global_seq_no", 0, 32),
                     BitField("ring_view", 0, 16),
                     BitField("pkt_id", 0, 16)]
+class Timeout(Packet):
+    fields_desc = [ BitField("cntrl_pkt_it", 0, 16) ]
 
 class Cntrl_Check(Packet):
     fields_desc = [ IntField("switch_global_seq_no", 0)]
@@ -123,6 +128,20 @@ class Tail(Packet):
                     BitField("tail_seq_no", 0, 32),
                     BitField("client_ip", 0, 32),
                     ShortField("recv_port", 0)]
+class StartViewChange(Packet):
+    fields_desc = [ ShortField("current_ring_view", 0),
+                    ShortField("old_ring_view", 0),
+                    ShortField("switch_id", 0),
+                    ShortField("num_shards", 0),
+                    BitField("highest_seen_seq_no", 0, 32)]
+class FinalizeViewChange(Packet):
+    fields_desc = [ ShortField("current_ring_view", 0),
+                    ShortField("prev_switch_id", 0),
+                    ShortField("next_switch_id", 0),
+                    BitField("highest_seen_seq_no", 0, 32)]
+
+
+
 
 bind_layers(PktgenTimerHeader, Ether)
 bind_layers(Ether, IP, type=TYPE_IP)
@@ -135,7 +154,9 @@ bind_layers(RingType, Read, type=TYPE_READ)
 bind_layers(RingType, Read, type=TYPE_READ_RESP)
 bind_layers(RingType, Subscribe, type=TYPE_SUB)
 bind_layers(RingType, Tail, type=TYPE_TAIL)
-bind_layers(Ether, Cntrl, type=TYPE_CONTROL) # TODO: Make ringtype
+bind_layers(Ether, Cntrl, type=TYPE_CONTROL)
+bind_layers(Ether, Timeout, type=TYPE_TIMEOUT)
+bind_layers(Ether, StartViewChange, type=TYPE_VIEW)
 
 def ValueCheck(self, field, data_dict, expect_value):
     value = data_dict[field]
@@ -510,6 +531,12 @@ class SequencingTest(BfRuntimeTest):
                     [table_circulate.make_key([gc.KeyTuple('meta.port_idx', i)])],
                     [table_circulate.make_data(action_name="MyIngress.circulate_port", data_field_list_in=[gc.DataTuple(name="port", val=recirc_ports[i])])])
     
+    def setup_switch_id_table(self, target, bfrt_info, switch_id):
+        table_sw_id = bfrt_info.table_get("MyIngress.get_switch_id")
+        table_sw_id.default_entry_set(
+                target, 
+                table_sw_id.make_data(action_name="MyIngress.get_switch_id", data_field_list_in=[gc.DataTuple(name="id", val=switch_id)]))
+    
     def setup_recirc_port_table(self, target, bfrt_info, tot_num_recirc_ports):
         table_recirc = bfrt_info.table_get("MyIngress.num_recirc_port_table")
         table_recirc.default_entry_set(
@@ -728,7 +755,8 @@ class SequencingTest(BfRuntimeTest):
 
        
     ###################### CONTROL PLANE RUNTIME ##############################3
-    def receive_pkt_from_tofino(self, bfrt_info, target, interface, duration):
+    def receive_pkt_from_tofino(self, bfrt_info, target, interface, duration, dstAddr, srcAddr, timeout_app_id):
+        self.setup_timeout_mechanism(bfrt_info, target, timeout_app_id, dstAddr, srcAddr)
         os.system("taskset -p -c 0 {}".format(os.getpid()))
         # This creates a raw socket exactly like tcpdump
         recv_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
@@ -757,23 +785,22 @@ class SequencingTest(BfRuntimeTest):
                             self.update_stream_subscriber_table(bfrt_info, target, ether_pkt[Subscribe].stream_id, ether_pkt[Subscribe].subscribe_port)
                     elif ether_pkt[RingType].type == TYPE_APPEND:
                         print("RECEIVED a packet with TYPE_APPEND")
-                        ether_pkt.show()
                     elif ether_pkt[RingType].type == TYPE_APPEND_RESP:
                         print("RECEIVED a packet with TYPE_APPEND_RESP")
-                        ether_pkt.show()
                     elif ether_pkt[RingType].type == TYPE_SUB_RESP:
                         print("RECEIVED a packet with TYPE_SUB_RESP")
                         ether_pkt.show()
                     elif ether_pkt[RingType].type == TYPE_TAIL:
                         print("RECEIVED a packet with TYPE_TAIL")
+                    elif ether_pkt[RingType].type == TYPE_FINAL_VIEW:
+                        print("RECEIVED a packet with TYPE_TAIL")
                         ether_pkt.show()
-                    elif ether_pkt.haslayer(Cntrl):
-                        print("RECEIVED a packet with TYPE_CNTRL")
-                        ether_pkt.show()
-	        #elif pkttimer.haslayer(RingType):
-		#    if pkttimer[RingType].type == TYPE_APPEND_RESP:
-                #    	print("RECEIVED a packet with TYPE_APPEND_RESP")
-                #        pkttimer.show()
+	        elif pkttimer.haslayer(RingType):
+		    if pkttimer[RingType].type == TYPE_TIMEOUT:
+                    	print("RECEIVED a packet with TYPE_TIMEOUT")
+                        pkttimer.show()
+                        run_view_change()
+                        self.setup_timeout_mechanism(bfrt_info, target, timeout_app_id, dstAddr, srcAddr)
             except socket.timeout:
 	        print("Halted: Waiting for packet to send tofino request")
 		continue
@@ -950,6 +977,155 @@ class SequencingTest(BfRuntimeTest):
     
     def make_port(self, pipe, local_port):
         return (pipe << 7) | local_port
+    
+    def send_start_view_change(self, interface, dstAddr, srcAddr):
+        old_view = self.view
+        self.view = self.view + 1
+        pkt = Ether(dst=dstAddr, src=srcAddr, type=TYPE_VIEW)/ \
+              StartViewChange(current_ring_view=self.view, old_ring_view=old_view, switch_id=self.switch_id, num_shards=self.num_shards, highest_seen_seq_no=0)
+        print("VIEW CHANGE PACKET WE ARE SENDING:")
+	pkt.show()
+        sendp(pkt, iface=interface, verbose=True)
+
+    def run_view_change(self, bfrt_info, target, timeout_app_id, dstAddr, srcAddr, interface, timeout_duration): # TODO need to drop other packets?
+        self.send_start_view_change(cpu_interface,dstAddr,srcAddr)
+        new_view_members = 0
+        os.system("taskset -p -c 0 {}".format(os.getpid()))
+        # This creates a raw socket exactly like tcpdump
+        recv_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+        recv_sock.bind((interface, 0))
+        # The Magic Constant: 18 (PACKET_IGNORE_OUTGOING)
+        # This prevents the socket from receiving packets sent by the local host
+        recv_sock.setsockopt(263, 18, 1)
+        new_view_members = 0
+        pkt_arr = []
+        while new_view_members < self.view_member_threshold:
+            start_time = time.time()
+            while (time.time() - start_time) < timeout_duration:
+                print("[*] Tofino Receive Socket Open and Listening...")
+                try:
+                    raw_data, addr = recv_sock.recvfrom(65535)
+                    pkttype = addr[2]
+                    if pkttype == 4:
+                        continue
+                    ether_pkt = Ether(raw_data)
+                    if ether_pkt.haslayer(RingType):
+                        if ether_pkt[RingType] == TYPE_VIEW:
+                            new_view_members += 1
+                            pkt_arr.append(ether_pkt)
+                    # TODO FININSH
+
+        # FIRST : SEQUENCE NUMBER CHECK
+        highest_seen_seq_no = 0
+        switch_ids = []
+        for idx in range(0, len(pkt_arr)):
+            # Get the sequence number
+            if highest_seen_seq_no == 0: 
+                highest_seen_seq_no = pkt_arr[idx][StartViewChange].highest_seen_seq_no
+            elif pkt_arr[idx][StartViewChange].highest_seen_seq_no < highest_seen_Seq_no:
+                highest_seen_seq_no = pkt_arr[idx][StartViewChange].highest_seen_seq_no
+
+            # Get the next member of the ring
+            member = (idx + 1) % len(pkt_arr)
+            switch_ids.append(pkt_arr[member][StartViewChange].switch_id)
+
+        for i in range(0, len(switch_ids)):
+            final_view_pkt = Ether(dstAddr, srcAddr, type=TYPE_FINAL_VIEW)/ \ # TODO: Add TYPE_FINAL_VIEW to packets, Add to P4
+                    FinalizeViewChange(current_ring_view=self.view,next_switch_id=switch_ids[i],highest_seen_seq_no=highest_seen_seq_no)
+            sendp(final_view_pkt, iface=interface, verbose=True)
+        ack_view_members = 0
+        while ack_view_members < new_view_members:
+            try:
+                raw_data, addr = recv_sock.recvfrom(65535)
+                pkttype = addr[2]
+                if pkttype == 4:
+                    continue
+                ether_pkt = Ether(raw_data)
+                if ether_pkt.haslayer(RingType):
+                    if ether_pkt[RingType] == TYPE_FINAL_VIEW:
+                        ack_view_members += 1
+                        pkt_arr.append(ether_pkt)
+        # Anything?
+    
+    def setup_timeout_mechanism(self, bfrt_info, target, timeout_app_id, dstAddr, srcAddr):
+        logger.info("=============== Testing Packet Generator trigger by Timer ===============")
+        pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
+        pktgen_pkt_buffer_table = bfrt_info.table_get("$PKTGEN_PKT_BUFFER")
+        pktgen_port_cfg_table = bfrt_info.table_get("$PKTGEN_PORT_CFG")
+
+
+        # timer pktgen app_id = 1 one shot 0
+        app_id = timeout_app_id
+
+        # Assuming not including the pkt gen header
+        # Assuming in bytes
+        pgen_pipe_id = 1
+        src_port = self.pgen_port(pgen_pipe_id)
+        # B x P to emulate 100G of client traffic
+        p_count = 1 # packets per batch
+        b_count = 1 # batch number
+        buff_offset = 1  # generated packets' payload will be taken from the offset in buffer
+        out_port = 192
+
+        # build expected generated packets
+	p = Ether(dst=dstAddr, src=srcAddr, type=TYPE_TIMEOUT)/ \
+            Timeout(cntrl_pkt_it=0)
+        raw_p = bytes(p)
+        pktlen = len(raw_p)
+        print("Length of the packet being sent is: {}".format(pktlen))
+        try:
+            logger.info("configure forwarding table")
+
+            # Enable packet generation on the port
+            logger.info("enable pktgen port")
+	    #port_target = gc.Target(device_id=0, pipe_id=0x1)
+            pktgen_port_cfg_table.entry_add(
+                target,
+                [pktgen_port_cfg_table.make_key([gc.KeyTuple('dev_port', src_port)])],
+                [pktgen_port_cfg_table.make_data([gc.DataTuple('pktgen_enable', bool_val=True)])])
+
+            # Configure the packet generation timer application
+            logger.info("configure pktgen application")
+            data = pktgen_app_cfg_table.make_data([gc.DataTuple('timer_nanosec', 100000),
+                                                   gc.DataTuple('app_enable', bool_val=False),
+                                                   gc.DataTuple('pkt_len', pktlen),
+                                                   gc.DataTuple('pkt_buffer_offset', buff_offset),
+                                                   gc.DataTuple('pipe_local_source_port', (src_port & 0x7F)),
+                                                   gc.DataTuple('increment_source_port', bool_val=False),
+                                                   gc.DataTuple('batch_count_cfg', b_count-1),
+                                                   gc.DataTuple('packets_per_batch_cfg', p_count-1),
+                                                   gc.DataTuple('ibg', 0),
+                                                   gc.DataTuple('ibg_jitter', 0),
+                                                   gc.DataTuple('ipg', 0),
+                                                   gc.DataTuple('ipg_jitter', 0),
+                                                   gc.DataTuple('batch_counter', 0),
+                                                   gc.DataTuple('pkt_counter', 0),
+                                                   gc.DataTuple('trigger_counter', 0)],
+                                                  '$PKTGEN_TRIGGER_TIMER_ONE_SHOT') # ONE_SHOT
+            pktgen_app_cfg_table.entry_add(
+                target,
+                [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', g_timer_app_id)])],
+                [data])
+            logger.info("configure packet buffer")
+            pktgen_pkt_buffer_table.entry_add(
+                target,
+                [pktgen_pkt_buffer_table.make_key([gc.KeyTuple('pkt_buffer_offset', buff_offset),
+                                                   gc.KeyTuple('pkt_buffer_size', pktlen)])],
+                [pktgen_pkt_buffer_table.make_data([gc.DataTuple('buffer', raw_p)])])
+            logger.info("enable pktgen")
+            pktgen_app_cfg_table.entry_mod(
+                target,
+                [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', g_timer_app_id)])],
+                [pktgen_app_cfg_table.make_data([gc.DataTuple('app_enable', bool_val=True)],
+                                                 '$PKTGEN_TRIGGER_TIMER_ONE_SHOT')]
+            )
+            
+        except gc.BfruntimeRpcException as e:
+            print(e)
+            raise e
+        finally:
+            pass
+
 
     def setup_timer_pkt_gen(self, bfrt_info, target, pkt_gen_app_id, dstAddr, srcAddr, ip_addr, payload_size, in_cntrl, cpu_interface, duration):
         logger.info("=============== Testing Packet Generator trigger by Timer ===============")
@@ -1296,13 +1472,8 @@ class SequencingTest(BfRuntimeTest):
         sock.send(pkt_buffer)
 
     def send_test_cntrl_packet(self, interface, dstAddr, srcAddr, ip_addr, in_cntrl, seq_no):
-        #print("Send cntrl packet!")
-        packed_ip = socket.inet_aton(ip_addr)
-        ip_int = struct.unpack("!I", packed_ip)[0]
         pkt = Ether(dst=dstAddr, src=srcAddr, type=TYPE_CONTROL)/ \
               Cntrl(global_seq_no=seq_no, ring_view=1, pkt_id=in_cntrl)
-        #print("CONTROL PACKET WE ARE SENDING:")
-	#pkt.show()
         sendp(pkt, iface=interface, verbose=True)
 
     def run_jump_sniff(self, external_interface, listen_ip, listen_port, tofino_interface, dstAddr, srcAddr, ip_addr):
@@ -1415,6 +1586,7 @@ class SequencingTest(BfRuntimeTest):
         num_shards = data['num_shards'] # NEW
         shard_size = data['shard_size'] # NEW
         self.view = data['start_view']
+        switch_id = data['switch_id']
         ports_to_ring_members = data['ports_to_ring_members']
         print(ports_to_ring_members)
         cntrl_timeout = data['cntrl_timeout']
@@ -1439,6 +1611,7 @@ class SequencingTest(BfRuntimeTest):
             ####################### SETUP MATCH-ACTION TABLES ##########################
             global_group_id = 1
             print("Number of loopback ports: {}".format(len(loopback_ports)))
+            self.setup_switch_id_table(target, bfrt_info, switch_id)
             self.setup_recirc_port_table(target, bfrt_info, len(loopback_ports))
             self.setup_circulate_table(target, bfrt_info, loopback_ports)
             #self.setup_ack_const(target, bfrt_info, ack_threshold)

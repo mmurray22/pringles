@@ -1,0 +1,3 @@
+- drop somewhere else? 
+- also check circulation loops for sequencing
+- latency varies with the number of stages 
