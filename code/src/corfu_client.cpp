@@ -21,17 +21,14 @@
 #include <stdexcept>
 #include <cstring>
 #include <atomic>
+#include <set>
 
 #include "corfu_client.h"
 #include "utils.h"
 #include "spdlog/spdlog.h"
 #include "yaml-cpp/yaml.h"
 
-#include "corfuclient.pb.h"
-#include "corfustorage.pb.h"
-#include "corfusequencer.pb.h"
-
-#define ERROR 0
+#define ERROR UINT32_MAX
 
 CorfuClient::CorfuClient(std::string input_file, uint64_t thread_id) {
    // Get packet types for sending/receiving
@@ -66,21 +63,32 @@ CorfuClient::CorfuClient(std::string input_file, uint64_t thread_id) {
 
     this->seq_recv_port = get_seq_recv_port(config);
     this->stor_recv_port = get_stor_recv_port(config);
+    this->aux_recv_port = get_aux_recv_port(config);
 
     this->num_m_per_extent = get_num_m_per_extent(config);
     this->num_m_per_rep_set = get_num_m_per_rep_set(config);
     this->extent_size = get_extent_size(config);
     this->seq_ip = get_seq_ip(config);
     this->storage_ips = get_stor_ips(config);
+    this->aux_ip = get_aux_ip(config);
 
     this->corfu_hdr = std::make_unique<struct corfu_cli_header>();
     corfu_hdr.get()->proto_type = htons(0);
     corfu_hdr.get()->thread_id = htonl(thread_id);
     corfu_hdr.get()->recv_port = htons(recv_port);
+    corfu_hdr.get()->req_id = htonl(req_id.load());
     this->corfu_append_hdr = std::make_unique<struct corfu_append>();
     corfu_append_hdr.get()->log_idx = htonl(0);
     corfu_append_hdr.get()->curr_epoch = htonl(0);
     corfu_append_hdr.get()->entry_size = htonl(0);
+    this->corfu_read_hdr = std::make_unique<struct corfu_read>();
+    corfu_read_hdr.get()->log_idx = htonl(0);
+    corfu_read_hdr.get()->curr_epoch = htonl(0);
+    this->corfu_trim_hdr = std::make_unique<struct corfu_trim>();
+    corfu_trim_hdr.get()->log_idx = htonl(0);
+    this->corfu_seal_hdr = std::make_unique<struct corfu_seal>();
+    corfu_seal_hdr.get()->curr_epoch = htonl(0);
+    
     struct in_addr addr;
     if (inet_pton(AF_INET, self_ip.c_str(), &addr) != 1) {
         throw std::runtime_error("Invalid IP address format");
@@ -89,6 +97,8 @@ CorfuClient::CorfuClient(std::string input_file, uint64_t thread_id) {
     corfu_hdr.get()->client_ip = self_client_ip;
 
     setup_auxiliary();
+
+    spdlog::info("gets here");
 
     // FOR DEBUGGING AUXILIARY FORMAT
     // uint64_t epoch = 0;
@@ -152,6 +162,8 @@ CorfuClient::CorfuClient(std::string input_file, uint64_t thread_id) {
     this->collect_stats = false;
     this->full_append = get_full_append(config);
     this->just_storage = get_just_storage(config);
+
+    spdlog::info("end of corfu constructor");
 }
 
 CorfuClient::~CorfuClient() {
@@ -183,6 +195,7 @@ void CorfuClient::execute(uint64_t thread_id) {
     spdlog::critical("Total number of sent appends (NOT necessarily successful): {} from thread {}", total_count, thread_id);
 }
 
+// this function is used to create the first auxiliary for all client machines according to the YAML config
 void CorfuClient::setup_auxiliary() {
     // NOTE: this seems like a maybe costly way to do this there must be a better way to organize things, maybe
     //       instead we can change the config file to be nested so you directly go for the ip of each replica?
@@ -229,9 +242,9 @@ void CorfuClient::setup_auxiliary() {
 
 bool CorfuClient::update_projection() {
     // epoch = log idx for layout
-    uint32_t target_epoch = curr_epoch + 1;
+    // uint32_t target_epoch = curr_epoch + 1;
     
-    std::string layout_data = layout_client->read(target_epoch);
+    std::string layout_data;// = layout_client->read(target_epoch);
     
     if (layout_data.empty() || layout_data == "err_unwritten") {
         return false; // no new configuration exists yet
@@ -261,7 +274,17 @@ bool CorfuClient::update_projection() {
     return true;
 }
 
-void CorfuClient::reconfigure(uint64_t /*log_idx*/, CorfuStorage& /*failing_unit*/) {
+void CorfuClient::reconfigure(const ReconfigChanges&) {
+    // send <seal, c_epoch> to storage servers & wait for acks
+
+    // using at least one replica in every extent compute the new projection newP based
+    // on any changes and <sealed, *> replies
+
+    // write to corfu auxiliary as a way to propose decision
+
+    // set P to decision
+
+    // increment c_epoch
     return;
 }
 
@@ -294,20 +317,19 @@ uint32_t CorfuClient::append(const std::string& entry) {
     
     // SEQUENCING PART
     if (!just_storage) {
-        size_t size_of_type_hdr = get_corfu_cli_header_size();
+        uint32_t my_req_id = req_id.fetch_add(1, std::memory_order_relaxed);
+        size_t size_of_hdr = get_corfu_cli_header_size();
         corfu_hdr.get()->proto_type = htons(CORFU_GETTOKEN_PROTO_TYPE);
+        corfu_hdr.get()->req_id = htonl(my_req_id);
         // spdlog::debug("Corfu header: {}, size of: {}", ntohs(corfu_hdr.get()->proto_type), size_of_type_hdr);
-        uint64_t allocated_packet_size = size_of_type_hdr + 1;
+        uint64_t allocated_packet_size = size_of_hdr;
 
         // Only need to read from the map once to get the queue
         // Create packet buffer which will be sent  
         std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
 
-        memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_type_hdr + 1);
-
-        // spdlog::debug("sending to {}:{}", seq_ip, seq_recv_port);
+        memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_hdr);
         
-        // TODO: CHECK IF THIS SHOULD BE SENT WITH SENDTO SYSCALL bc sending to socket lmao
         net->send_client_udp_packet(
             std::move(packet), 
             allocated_packet_size,
@@ -315,42 +337,36 @@ uint32_t CorfuClient::append(const std::string& entry) {
             seq_recv_port
         );
 
-        while (!end_thread) {
-        
-            char* msg = net->recv_packet();
+        char* msg = nullptr;
+        auto recv_start = std::chrono::high_resolution_clock::now();
+        auto read_time = std::chrono::high_resolution_clock::duration::zero();
 
-            if (!msg) continue;
+        while (!end_thread && read_time < TIMEOUT) {
+            char* candidate = net->recv_packet();
+            read_time = std::chrono::high_resolution_clock::now() - recv_start;
 
-            // start timer
-            // auto msg_time = std::chrono::high_resolution_clock::now();
-            // auto read_time = std::chrono::high_resolution_clock::duration::zero();
-            // while (read_time < TIMEOUT && !msg) {
-            //     msg = net->recv_packet();
-            //     read_time = std::chrono::high_resolution_clock::now() - msg_time;
-            // }
-
-            // if (!msg && read_time >= TIMEOUT) {
-            //     // TODO i think you need to reconfigure here
-            //     // spdlog::critical("Append: We did not receive anything from sequencer before timeout");
-            //     return ERROR; // failure
-            // }
-
-            // recv packet from the sequencer
-            // corfusequencer::Payload packet_contents = corfu_sequencer_deserialize_str_entry(std::make_unique<std::string>(msg));
-
-            // if (packet_contents.packet_type() != CORFU_GETTOKEN_REPLY_PROTO_TYPE) {
-            //     return ERROR;
-            // }
-
-            struct corfu_seq_header* recv_hdr = (struct corfu_seq_header*)msg;
-            if (ntohs(recv_hdr->proto_type) != CORFU_GETTOKEN_REPLY_PROTO_TYPE) {
+            if (!candidate) {
                 continue;
             }
 
-            struct corfu_gettoken_reply* reply = (struct corfu_gettoken_reply*)(msg + sizeof(struct corfu_seq_header));
-            log_idx = ntohl(reply->log_idx);
+            struct corfu_seq_header* recv_hdr = (struct corfu_seq_header*)candidate;
+            uint16_t proto = ntohs(recv_hdr->proto_type);
+            uint32_t resp_req_id = ntohl(recv_hdr->req_id);
+            if (resp_req_id != my_req_id || proto != CORFU_GETTOKEN_REPLY_PROTO_TYPE) {
+                continue;
+            }
+
+            msg = candidate;
             break;
         }
+
+        if (!msg) {
+            return ERROR;
+        }
+
+        struct corfu_gettoken_reply* reply = (struct corfu_gettoken_reply*)(msg + sizeof(struct corfu_seq_header));
+        log_idx = ntohl(reply->log_idx);
+
         spdlog::debug("Append: cid {} got index value {} from sequencer", cid, log_idx);
     }
 
@@ -367,34 +383,31 @@ uint32_t CorfuClient::append(const std::string& entry) {
             return ERROR;
         }
 
+        // assuming num_m_per_extent = 2, 
         // mod relative log pos, even = first machine, odd = second machine
-        uint64_t machine = relative_log_pos % num_m_per_extent;
+        uint64_t machine = relative_log_pos % send_machines.size();
 
         // for every replica in the set
         for (uint64_t sm : send_machines[machine]) {
             // NEED TO VERIFY CID, TID, IDX returned in response otherwise we could be reading an older packet not meant for us
-            // std::unique_ptr<std::string> append_packet = corfu_client_serialize_str_entry(entry, CORFU_APPEND_PROTO_TYPE, cid, thread_id, relative_log_pos, curr_epoch);
-            // uint64_t allocated_packet_size = append_packet->length() + 1;
-            // // spdlog::debug("append packet is of size: {}", allocated_packet_size);
-            // std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
-            // memcpy(packet.get(), append_packet->c_str(), allocated_packet_size);
-
+            uint32_t my_req_id = req_id.fetch_add(1, std::memory_order_relaxed);
 
             size_t size_of_type_hdr = get_corfu_append_header_size();
             size_t size_of_hdr = get_corfu_cli_header_size();
             corfu_hdr.get()->proto_type = htons(CORFU_APPEND_PROTO_TYPE);
+            corfu_hdr.get()->req_id = htonl(my_req_id);
             spdlog::debug("Type header: {}, size of corfu hdr: {} and corfu append hdr: {}", corfu_hdr.get()->proto_type, size_of_hdr, size_of_type_hdr);
-            uint64_t allocated_packet_size = size_of_type_hdr + size_of_hdr + payload_size + 1;
+            uint64_t allocated_packet_size = size_of_type_hdr + size_of_hdr + entry.size();
 
             // Only need to read from the map once to get the queue
             // Create packet buffer which will be sent
             std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
             corfu_append_hdr.get()->log_idx = htonl(relative_log_pos);
             corfu_append_hdr.get()->curr_epoch = htonl(curr_epoch);
-            corfu_append_hdr.get()->entry_size = htonl(payload_size);
+            corfu_append_hdr.get()->entry_size = htonl(entry.size());
             memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_hdr);
             memcpy(packet.get() + size_of_hdr, reinterpret_cast<const char*>(corfu_append_hdr.get()), size_of_type_hdr);
-            memcpy(packet.get() + size_of_hdr + size_of_type_hdr, entry.c_str(), payload_size + 1);
+            memcpy(packet.get() + size_of_hdr + size_of_type_hdr, entry.c_str(), entry.size());
 
             spdlog::debug("Size of packet: {} and size of payload: {} and size of hdr: {}", allocated_packet_size, payload_size, size_of_hdr);
             spdlog::debug("client {} is appending to machine {}", cid, sm);
@@ -405,46 +418,42 @@ uint32_t CorfuClient::append(const std::string& entry) {
                 storage_ips[sm],
                 stor_recv_port
             );
-            char* msg = net->recv_packet();
 
-            if (end_thread) {
-                return ERROR;
+            char* msg = nullptr;
+            uint16_t proto = 0;
+            auto recv_start = std::chrono::high_resolution_clock::now();
+            auto read_time = std::chrono::high_resolution_clock::duration::zero();
+
+            while (!end_thread && read_time < TIMEOUT) {
+                char* candidate = net->recv_packet();
+                read_time = std::chrono::high_resolution_clock::now() - recv_start;
+
+                if (!candidate) {
+                    continue;
+                }
+
+                struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)candidate;
+                uint32_t resp_req_id = ntohl(recv_hdr->req_id);
+                if (resp_req_id != my_req_id) {
+                    continue;
+                }
+
+                msg = candidate;
+                proto = ntohs(recv_hdr->proto_type);
+                break;
             }
 
             if (!msg) {
-                // spdlog::debug("send machine didn't send back a packet");
                 return ERROR;
             }
 
-            // start timer
-            // msg_time = std::chrono::high_resolution_clock::now();
-            // read_time = std::chrono::high_resolution_clock::duration::zero();
-            // while (read_time < TIMEOUT && !msg) {
-            //     msg = net->recv_packet();
-            //     read_time = std::chrono::high_resolution_clock::now() - msg_time;
-            // }
-
-            // // must reconfigure if there's no response
-            // if (!msg && read_time >= TIMEOUT) {
-            //     // TODO: THIS IS A BLACK BOX
-            //     // spdlog::info("Append: Must reconfigure because there was no response");
-            //     // std::shared_ptr<CorfuStorage> failing_unit = send_machines[0];
-            //     // reconfigure(log_idx, *failing_unit);
-            //     // // spdlog::info("Append: Just reconfigured, you should attempt to append again");
-            //     return ERROR; // return error
-            // }
-
             // CHECK FOR ACK OR ERROR
-
-            struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)msg;
-            uint16_t proto = ntohs(recv_hdr->proto_type);
-
             if (proto == CORFU_ACK_PROTO_TYPE) {
                 spdlog::debug("Append: received an ack, continuing to write to next server if there are replicas");
                 continue;
             }
 
-            if (proto == CORFU_SEALED_PROTO_TYPE) {
+            if (proto == CORFU_ERR_SEALED_PROTO_TYPE) {
                 if (update_projection()) { // check if the projection was updated & copy it locally and try the read again
                     return append(entry);
                 }
@@ -476,11 +485,17 @@ std::string CorfuClient::read(uint64_t log_idx) {
     uint64_t relative_log_pos = map_result.first;
     std::vector<std::vector<uint64_t>> send_machines = map_result.second;
 
+    uint32_t my_req_id = req_id.fetch_add(1, std::memory_order_relaxed);
+
     if (send_machines.empty()) {
         return "should reconfigure";
     }
 
-    uint64_t machine = relative_log_pos % num_m_per_extent;
+    uint64_t machine = relative_log_pos % send_machines.size();
+
+    if (send_machines[machine].empty()) {
+        return "should reconfigure";
+    }
 
     size_t size_of_hdr = get_corfu_cli_header_size();
     size_t size_of_type_hdr = get_corfu_read_header_size();
@@ -489,11 +504,12 @@ std::string CorfuClient::read(uint64_t log_idx) {
     std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
     
     corfu_hdr.get()->proto_type = htons(CORFU_READ_PROTO_TYPE);
-    corfu_append_hdr.get()->log_idx = htonl(relative_log_pos);
-    corfu_append_hdr.get()->curr_epoch = htonl(curr_epoch);
+    corfu_hdr.get()->req_id = htonl(my_req_id);
+    corfu_read_hdr.get()->log_idx = htonl(relative_log_pos);
+    corfu_read_hdr.get()->curr_epoch = htonl(curr_epoch);
 
     memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_hdr);
-    memcpy(packet.get() + size_of_hdr, reinterpret_cast<const char*>(corfu_append_hdr.get()), size_of_type_hdr);
+    memcpy(packet.get() + size_of_hdr, reinterpret_cast<const char*>(corfu_read_hdr.get()), size_of_type_hdr);
 
     net->send_client_udp_packet(
         std::move(packet), 
@@ -502,23 +518,35 @@ std::string CorfuClient::read(uint64_t log_idx) {
         stor_recv_port
     );
     
-    char* msg = net->recv_packet();
+    char* msg = nullptr;
+    uint16_t proto = 0;
     auto start_time = std::chrono::high_resolution_clock::now();
     auto read_time = std::chrono::high_resolution_clock::duration::zero();
     
-    while (read_time < TIMEOUT && !msg) {
-        msg = net->recv_packet();
+    while (read_time < TIMEOUT) {
+        char* candidate = net->recv_packet();
         read_time = std::chrono::high_resolution_clock::now() - start_time;
+
+        if (!candidate) {
+            continue;
+        }
+
+        struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)candidate;
+        uint32_t resp_req_id = ntohl(recv_hdr->req_id);
+        if (resp_req_id != my_req_id) {
+            continue;
+        }
+
+        msg = candidate;
+        proto = ntohs(recv_hdr->proto_type);
+        break;
     }
 
-    if (!msg && read_time >= TIMEOUT) {
+    if (!msg) {
         return "reconfigured";
     }
 
-    struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)msg;
-    uint16_t proto = ntohs(recv_hdr->proto_type);
-
-    if (proto == CORFU_SEALED_PROTO_TYPE) {
+    if (proto == CORFU_ERR_SEALED_PROTO_TYPE) {
         if (update_projection()) { // check if the projection was updated & copy it locally and try the read again
             return read(log_idx);
         }
@@ -528,15 +556,19 @@ std::string CorfuClient::read(uint64_t log_idx) {
     if (proto == CORFU_UNWRITTEN_PROTO_TYPE) return "err_unwritten";
 
     if (proto == CORFU_STORE_READ_PROTO_TYPE) {
-        char* content = msg + sizeof(struct corfu_storage_header);
-        return std::string(content);
+        size_t hdr_sz = get_corfu_storage_header_size();
+        size_t reply_sz = get_corfu_read_reply_size();
+        struct corfu_read_reply* reply_hdr = (struct corfu_read_reply*)(msg + hdr_sz);
+        uint32_t entry_size = ntohl(reply_hdr->entry_size);
+        char* content = msg + hdr_sz + reply_sz;
+        return std::string(content, entry_size);
     }
     
     return "";
 }
 
 uint64_t CorfuClient::fill(uint64_t idx) {
-    std::string junk = "err_junk";
+    std::string junk = "junk";
     std::pair<uint64_t, std::vector<std::vector<uint64_t>>> map_result = map(idx);
     uint64_t relative_log_pos = map_result.first;
     std::vector<std::vector<uint64_t>> send_machines = map_result.second;
@@ -545,15 +577,17 @@ uint64_t CorfuClient::fill(uint64_t idx) {
         return ERROR;
     }
 
-    uint64_t machine = relative_log_pos % num_m_per_extent;
+    uint64_t machine = relative_log_pos % send_machines.size();
     size_t size_of_hdr = get_corfu_cli_header_size();
     size_t size_of_type_hdr = get_corfu_append_header_size();
     uint64_t allocated_packet_size = size_of_hdr + size_of_type_hdr + junk.size() + 1;
 
     for (uint64_t sm : send_machines[machine]) {
+        uint32_t my_req_id = req_id.fetch_add(1, std::memory_order_relaxed);
         std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
         
         corfu_hdr.get()->proto_type = htons(CORFU_APPEND_PROTO_TYPE);
+        corfu_hdr.get()->req_id = htonl(my_req_id);
         corfu_append_hdr.get()->log_idx = htonl(relative_log_pos);
         corfu_append_hdr.get()->curr_epoch = htonl(curr_epoch);
         corfu_append_hdr.get()->entry_size = htonl(junk.size());
@@ -569,21 +603,33 @@ uint64_t CorfuClient::fill(uint64_t idx) {
             stor_recv_port
         );
         
-        char* msg = net->recv_packet();
+        char* msg = nullptr;
+        uint16_t proto = 0;
         auto start_time = std::chrono::high_resolution_clock::now();
         auto read_time = std::chrono::high_resolution_clock::duration::zero();
         
-        while (read_time < TIMEOUT && !msg) {
-            msg = net->recv_packet();
+        while (read_time < TIMEOUT) {
+            char* candidate = net->recv_packet();
             read_time = std::chrono::high_resolution_clock::now() - start_time;
+
+            if (!candidate) {
+                continue;
+            }
+
+            struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)candidate;
+            uint32_t resp_req_id = ntohl(recv_hdr->req_id);
+            if (resp_req_id != my_req_id) {
+                continue;
+            }
+
+            msg = candidate;
+            proto = ntohs(recv_hdr->proto_type);
+            break;
         }
 
-        if (!msg && read_time >= TIMEOUT) return ERROR;
+        if (!msg) return ERROR;
 
-        struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)msg;
-        uint16_t proto = ntohs(recv_hdr->proto_type);
-
-        if (proto == CORFU_SEALED_PROTO_TYPE) {
+        if (proto == CORFU_ERR_SEALED_PROTO_TYPE) {
             if (update_projection()) { // check if the projection was updated & copy it locally and try the read again
                 return fill(idx);
             }
@@ -607,41 +653,56 @@ bool CorfuClient::trim(uint64_t log_idx) {
 
     if (send_machines.empty()) return false; 
 
-    uint64_t machine = relative_log_pos % num_m_per_extent;
+    uint64_t machine = relative_log_pos % send_machines.size();
     size_t size_of_hdr = get_corfu_cli_header_size();
     size_t size_of_type_hdr = get_corfu_trim_header_size();
-    uint64_t allocated_packet_size = size_of_hdr + size_of_type_hdr + 1;
+    uint64_t allocated_packet_size = size_of_hdr + size_of_type_hdr;
 
     for (uint64_t sm : send_machines[machine]) {
+        uint32_t my_req_id = req_id.fetch_add(1, std::memory_order_relaxed);
         std::unique_ptr<char[]> packet = std::make_unique<char[]>(allocated_packet_size);
         
         corfu_hdr.get()->proto_type = htons(CORFU_TRIM_PROTO_TYPE);
-        corfu_append_hdr.get()->log_idx = htonl(relative_log_pos);
-        corfu_append_hdr.get()->curr_epoch = htonl(0);
+        corfu_hdr.get()->req_id = htonl(my_req_id);
+        corfu_trim_hdr.get()->log_idx = htonl(relative_log_pos);
 
         memcpy(packet.get(), reinterpret_cast<const char*>(corfu_hdr.get()), size_of_hdr);
-        memcpy(packet.get() + size_of_hdr, reinterpret_cast<const char*>(corfu_append_hdr.get()), size_of_type_hdr);
+        memcpy(packet.get() + size_of_hdr, reinterpret_cast<const char*>(corfu_trim_hdr.get()), size_of_type_hdr);
 
         net->send_client_udp_packet(
             std::move(packet), 
-            allocated_packet_size, 
+            allocated_packet_size,
             storage_ips[sm],
             stor_recv_port
         );
         
-        char* msg = net->recv_packet();
+        char* msg = nullptr;
+        uint16_t proto = 0;
         auto start_time = std::chrono::high_resolution_clock::now();
         auto read_time = std::chrono::high_resolution_clock::duration::zero();
         
-        while (read_time < TIMEOUT && !msg) {
-            msg = net->recv_packet();
+        while (read_time < TIMEOUT) {
+            char* candidate = net->recv_packet();
             read_time = std::chrono::high_resolution_clock::now() - start_time;
+
+            if (!candidate) {
+                continue;
+            }
+
+            struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)candidate;
+            uint32_t resp_req_id = ntohl(recv_hdr->req_id);
+            if (resp_req_id != my_req_id) {
+                continue;
+            }
+
+            msg = candidate;
+            proto = ntohs(recv_hdr->proto_type);
+            break;
         }
 
-        if (!msg && read_time >= TIMEOUT) return false;
+        if (!msg) return false;
 
-        struct corfu_storage_header* recv_hdr = (struct corfu_storage_header*)msg;
-        if (ntohs(recv_hdr->proto_type) == CORFU_ACK_PROTO_TYPE) {
+        if (proto == CORFU_ACK_PROTO_TYPE) {
             continue;
         } else {
             return false;

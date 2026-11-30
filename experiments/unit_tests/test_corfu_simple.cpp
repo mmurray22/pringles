@@ -8,10 +8,6 @@
 #include "spdlog/spdlog.h"
 #include "corfu_client.h"
 
-#include "corfuclient.pb.h"
-#include "corfustorage.pb.h"
-#include "corfusequencer.pb.h"
-
 #include "corfu_sequencer.h"
 #include "utils.h"
 

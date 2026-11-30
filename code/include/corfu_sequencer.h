@@ -7,7 +7,6 @@
 #include "utils.h"
 #include "spdlog/spdlog.h"
 #include "network.h"
-#include "trace.h"
 #include "corfu_headers.h"
 
 #include <tbb/concurrent_vector.h>

@@ -319,6 +319,14 @@ std::string get_seq_ip(const YAML::Node& config) {
     return config["seq_ip"].as<std::string>();
 }
 
+std::string get_aux_recv_port(YAML::Node config) {
+    return config["aux_recv_port"].as<std::string>();
+}
+
+std::string get_aux_ip(const YAML::Node& config) {
+    return config["aux_ip"].as<std::string>();
+}
+
 uint64_t get_num_m_per_extent(const YAML::Node& config) {
     return config["machines_per_extent"].as<uint64_t>();
 }

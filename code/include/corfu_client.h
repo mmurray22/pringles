@@ -3,7 +3,6 @@
 #include "corfu_storage.h"
 #include "corfu_sequencer.h"
 #include "network.h"
-#include "trace.h"
 #include "utils.h"
 #include "structs.h"
 #include <vector>
@@ -33,8 +32,7 @@ enum PacketType {
 class CorfuClient {
 protected:
 	uint32_t cid;
-	uint32_t curr_epoch = 0;
-	std::unique_ptr<CorfuClient> layout_client;
+	std::atomic<uint32_t> curr_epoch{0};
 	bool update_projection();
 
 	std::shared_ptr<Network> net;
@@ -44,9 +42,11 @@ protected:
 	uint64_t recv_port;
 	std::string seq_recv_port;
 	std::string stor_recv_port;
+	std::string aux_recv_port;
 
 	// ips
 	std::string seq_ip;
+	std::string aux_ip;
 	std::vector<std::string> storage_ips;
 
 	std::thread recv_thread;
@@ -55,9 +55,13 @@ protected:
 
 	uint32_t thread_id;
 	uint32_t global_thread_id;
+	std::atomic<uint32_t> req_id{0};
 
 	std::unique_ptr<struct corfu_cli_header> corfu_hdr;
 	std::unique_ptr<struct corfu_append> corfu_append_hdr;
+	std::unique_ptr<struct corfu_read> corfu_read_hdr;
+	std::unique_ptr<struct corfu_trim> corfu_trim_hdr;
+	std::unique_ptr<struct corfu_seal> corfu_seal_hdr;
 
 	// auxiliary variables
 	uint64_t num_m_per_extent;
@@ -76,12 +80,31 @@ protected:
 	bool full_append;
 	bool just_storage;
 
+	// new auxiliary stuff
+	using EpochMap = std::map<std::pair<uint64_t, uint64_t>, std::vector<std::vector<uint64_t>>>;
+
+	std::string serialize_projection(
+		uint32_t epoch,
+		uint32_t m_per_extent,
+		const std::vector<std::string>& ips,
+		const EpochMap& epoch_ranges);
+
+	bool deserialize_projection(
+		const std::string& data,
+		uint32_t& out_epoch,
+		uint32_t& out_m_per_extent,
+		std::vector<std::string>& out_ips,
+		EpochMap& out_epoch_ranges);
+
+	std::string read_aux(uint32_t epoch);
+	bool write_aux(uint32_t epoch, const std::string& layout_bytes, std::string& winning_layout);
+	void reconfigure(const ReconfigChanges&);
+
 public:
 	CorfuClient(std::string input_file, uint64_t thread_id);
 	// CorfuClient(std::vector<uint32_t> layout_servers);
 	~CorfuClient();
 
-	void reconfigure(uint64_t log_idx, CorfuStorage& failing_unit);
 	uint32_t append(const std::string& entry);
 	std::string read(uint64_t log_idx);
 	bool trim(uint64_t log_idx);

@@ -4,8 +4,9 @@
 #include <memory>
 #include <thread>
 #include "network.h"
-#include "trace.h"
 #include "corfu_headers.h"
+#include "utils.h"
+#include <shared_mutex>
 
 #include <tbb/concurrent_vector.h>
 #include <tbb/concurrent_hash_map.h>
@@ -31,11 +32,12 @@ enum StoragePacketType {
 
 class CorfuStorage {
     public:
-        CorfuStorage(uint64_t ssid, std::string input_file);
+        CorfuStorage(int64_t ssid, std::string input_file);
         ~CorfuStorage();
 
-        uint64_t ssid = 0;  // storage server ID
-        int64_t s_epoch = 0;  // current epoch
+        int64_t ssid = 0;  // storage server ID
+        std::shared_mutex epoch_mu;
+        std::atomic<uint32_t> s_epoch{0};  // current epoch
         std::atomic<uint64_t> mark{0};  // highest written address
 
         bool store(uint64_t idx, std::string entry);

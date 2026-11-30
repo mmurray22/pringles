@@ -16,8 +16,8 @@ CorfuSequencer::CorfuSequencer(std::string input_file) {
     SPDLOG_INFO("Sequencer Thread starting with TID = {}", gettid());
 
     end_thread = false;
-    curr_idx.store(1);
-		        
+    curr_idx.store(0);
+	
 
     int append_req_port = std::stoi(get_seq_recv_port(config)); 
     this->num_append_req_threads = get_append_req_threads(config);
@@ -89,6 +89,7 @@ void CorfuSequencer::append_request(int append_port, std::unique_ptr<Network> ap
             uint32_t client_ip = recv_header->client_ip;
 
             uint16_t recv_port = ntohs(recv_header->recv_port);
+            uint32_t req_id = ntohl(recv_header->req_id);
             spdlog::debug("Sequencer {} received a token request from client at {}", thread_id, recv_port);
             
             size_t size_of_reply = get_corfu_gettoken_reply_size();
@@ -100,6 +101,7 @@ void CorfuSequencer::append_request(int append_port, std::unique_ptr<Network> ap
 	        struct corfu_seq_header* hdr = (struct corfu_seq_header*)(buf);
             gettoken_reply->log_idx = htonl(idx);
             hdr->proto_type = htons(CORFU_GETTOKEN_REPLY_PROTO_TYPE);
+            hdr->req_id = htonl(req_id);
 
             server_addr.sin_port = htons(recv_port);
             server_addr.sin_addr.s_addr = client_ip;
@@ -107,7 +109,6 @@ void CorfuSequencer::append_request(int append_port, std::unique_ptr<Network> ap
         }
         num_received += 1;
     }
-    SPDLOG_INFO("end thread prob errored");
     append_net->stop_batch_threads();
     close(comms_socket);
     spdlog::critical("Total num received: {}", num_received);

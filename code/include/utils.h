@@ -70,6 +70,7 @@ std::string get_switch_ip(YAML::Node config);
 std::array<uint8_t,6> get_cli_mac(YAML::Node config);
 std::vector<std::string> get_cli_ip(YAML::Node config);
 std::string get_seq_ip(const YAML::Node& config);
+std::string get_aux_ip(const YAML::Node& config);
 uint64_t get_num_m_per_extent(const YAML::Node& config);
 uint64_t get_num_m_per_rep_set(const YAML::Node& config);
 uint64_t get_extent_size(const YAML::Node& config);
@@ -83,6 +84,7 @@ uint64_t get_switch_append_req_port(YAML::Node config);
 uint64_t get_switch_append_resp_port(YAML::Node config);
 
 std::string get_seq_recv_port(YAML::Node config);
+std::string get_aux_recv_port(YAML::Node config);
 
 uint64_t get_use_switch(YAML::Node config);
 uint64_t get_use_stor(YAML::Node config);

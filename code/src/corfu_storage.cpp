@@ -7,7 +7,7 @@
 
 // const uint64_t MAX_WAIT_TIME = 100;
 
-CorfuStorage::CorfuStorage(uint64_t ssid, std::string input_file)
+CorfuStorage::CorfuStorage(int64_t ssid, std::string input_file)
     : ssid(ssid), s_epoch(0), mark(0), terminate(false)
 {
     YAML::Node config = YAML::LoadFile(input_file);
@@ -27,6 +27,9 @@ CorfuStorage::CorfuStorage(uint64_t ssid, std::string input_file)
     terminate = false;
 
     int append_req_port = std::stoi(get_stor_recv_port(config));
+    if (ssid == -1) {
+        append_req_port = std::stoi(get_aux_recv_port(config));
+    }
     this->num_append_req_threads = get_store_append_req_threads(config);
     spdlog::debug("append req threads: {}", num_append_req_threads);
     for (uint64_t i = 0; i < num_append_req_threads; i++) {
@@ -49,17 +52,23 @@ CorfuStorage::CorfuStorage(uint64_t ssid, std::string input_file)
 }
 
 CorfuStorage::~CorfuStorage() {
-    // terminate = true;
-    // if (storage_thread.joinable()) {
-    //     storage_thread.join();
-    // }
-    // spdlog::debug("Storage thread with ssid {} joined!", ssid);
+    terminate.store(true);
+    for (auto& t : append_req_threads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    for (int fd : append_socket) {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
 }
 
 bool CorfuStorage::store(uint64_t idx, std::string entry) {
     if (stor == StorageType::MEM_KV) {
         KVMap::accessor acc;
-        if (just_storage) {
+        if (just_storage && ssid != -1) {
             idx = curr_idx.load();
             curr_idx.fetch_add(1);
             kv_store.insert(acc, idx);
@@ -111,106 +120,182 @@ void CorfuStorage::server(int append_port, std::unique_ptr<Network> append_net, 
         struct corfu_cli_header* recv_header = (struct corfu_cli_header*)buf;
         uint16_t recv_port = ntohs(recv_header->recv_port);
         uint32_t client_ip = recv_header->client_ip;
+        uint32_t req_id = ntohl(recv_header->req_id);
+        server_addr.sin_port = htons(recv_port);
+        server_addr.sin_addr.s_addr = client_ip;
         
         switch (ntohs(recv_header->proto_type)) {
             case CORFU_APPEND_PROTO_TYPE: {
                 spdlog::info("storage {} got an append req from client", ssid);
-                
-                struct corfu_append* append_entry = (struct corfu_append*)(buf + sizeof(struct corfu_cli_header));
- 	            uint32_t log_idx = ntohl(append_entry->log_idx);
-                // uint32_t curr_epoch = ntohl(append_entry->curr_epoch);
-                // uint32_t entry_size = ntohl(append_entry->entry_size);
-                char* entry = (char*)(buf + sizeof(struct corfu_cli_header) + sizeof(struct corfu_append));
-                std::string string_to_store(entry);
 
-                if (store(log_idx, entry)) {
-                    // Atomic max update for the mark tracking high address
-                    uint64_t current_mark = mark.load();
-                    while (log_idx > current_mark && !mark.compare_exchange_weak(current_mark, log_idx)) {}
+                auto* append_entry = reinterpret_cast<struct corfu_append*>(buf + sizeof(struct corfu_cli_header));
+                uint32_t log_idx = ntohl(append_entry->log_idx);
+                uint32_t curr_epoch = ntohl(append_entry->curr_epoch);
+                uint32_t entry_size = ntohl(append_entry->entry_size);
+                char* entry = buf + sizeof(struct corfu_cli_header) + sizeof(struct corfu_append);
 
-                    size_t size_of_hdr = get_corfu_storage_header_size();
-                    uint64_t allocated_packet_size = size_of_hdr + 1;
+                size_t size_of_hdr = get_corfu_storage_header_size();
 
-                    // Create packet buffer which will be sent  
-                    struct corfu_storage_header* hdr = (struct corfu_storage_header*)(buf);
+                std::string existing_content;
+                bool is_sealed = false;
+                bool is_written = false;
+                bool is_deleted = false;
+
+                {
+                    std::shared_lock<std::shared_mutex> lock(epoch_mu);
+
+                    if (curr_epoch != s_epoch.load(std::memory_order_acquire)) {
+                        is_sealed = true;
+                    } else {
+                        uint64_t target_idx = (just_storage && ssid != -1)
+                                                ? curr_idx.fetch_add(1, std::memory_order_relaxed)
+                                                : static_cast<uint64_t>(log_idx);
+
+                        KVMap::accessor acc;
+                        if (kv_store.insert(acc, target_idx)) {
+                            acc->second = std::make_pair(std::string(entry, entry_size), false);
+                            acc.release();
+
+                            uint64_t next_addr = target_idx + 1;
+                            uint64_t current_mark = mark.load(std::memory_order_relaxed);
+                            while (next_addr > current_mark &&
+                                !mark.compare_exchange_weak(current_mark, next_addr, std::memory_order_acq_rel)) {}
+                        } else if (acc->second.second) {
+                            is_deleted = true;
+                        } else {
+                            is_written = true;
+                            existing_content = acc->second.first;
+                        }
+                    }
+                } // release epoch_mu before sendto()
+
+                auto* hdr = reinterpret_cast<struct corfu_storage_header*>(buf);
+                hdr->req_id = htonl(req_id);
+
+                if (is_sealed) {
+                    hdr->proto_type = htons(CORFU_ERR_SEALED_PROTO_TYPE);
+                    sendto(send_socket, hdr, size_of_hdr, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                } else if (is_deleted) {
+                    hdr->proto_type = htons(CORFU_DELETED_PROTO_TYPE);
+                    sendto(send_socket, hdr, size_of_hdr, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                } else if (is_written) {
+                    hdr->proto_type = htons(CORFU_WRITTEN_PROTO_TYPE);
+                    size_t size_of_reply = get_corfu_read_reply_size();
+                    struct corfu_read_reply read_reply{};
+                    read_reply.entry_size = htonl(static_cast<uint32_t>(existing_content.size()));
+
+                    uint64_t out_size = size_of_hdr + size_of_reply + existing_content.size();
+                    std::unique_ptr<char[]> out_packet = std::make_unique<char[]>(out_size);
+                    memcpy(out_packet.get(), hdr, size_of_hdr);
+                    memcpy(out_packet.get() + size_of_hdr, &read_reply, size_of_reply);
+                    memcpy(out_packet.get() + size_of_hdr + size_of_reply, existing_content.data(), existing_content.size());
+                    sendto(send_socket, out_packet.get(), out_size, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                } else {
                     hdr->proto_type = htons(CORFU_ACK_PROTO_TYPE);
-
-                    server_addr.sin_port = htons(recv_port);
-                    server_addr.sin_addr.s_addr = client_ip;
-                    sendto(send_socket, buf, allocated_packet_size, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                    sendto(send_socket, hdr, size_of_hdr, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
                 }
+
                 num_received += 1;
                 break;
             }
             case CORFU_READ_PROTO_TYPE: {
                 spdlog::info("storage {} got a read req from client", ssid);
-                struct corfu_append* read_entry = (struct corfu_append*)(buf + sizeof(struct corfu_cli_header)); // Reusing format
+                struct corfu_read* read_entry = (struct corfu_read*)(buf + sizeof(struct corfu_cli_header));
                 uint32_t log_idx = ntohl(read_entry->log_idx);
-                
-                KVMap::const_accessor acc;
+                uint32_t curr_epoch = ntohl(read_entry->curr_epoch);
+
+                // create return packet
                 size_t size_of_hdr = get_corfu_storage_header_size();
-                struct corfu_storage_header* hdr = (struct corfu_storage_header*)(buf);
+                struct corfu_storage_header* hdr = (struct corfu_storage_header*)(buf); // CHANGED: reuse buf in place
+                hdr->req_id = htonl(req_id);
 
-                if (!kv_store.find(acc, log_idx)) {
-                    hdr->proto_type = htons(CORFU_UNWRITTEN_PROTO_TYPE);
-                    server_addr.sin_port = htons(recv_port);
-                    server_addr.sin_addr.s_addr = client_ip;
-                    sendto(send_socket, buf, size_of_hdr + 1, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
-                } else if (acc->second.second) { // deleted
-                    hdr->proto_type = htons(CORFU_DELETED_PROTO_TYPE);
-                    server_addr.sin_port = htons(recv_port);
-                    server_addr.sin_addr.s_addr = client_ip;
-                    sendto(send_socket, buf, size_of_hdr + 1, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                uint16_t status = CORFU_STORE_READ_PROTO_TYPE;
+                std::string content;
+
+                {
+                    std::shared_lock<std::shared_mutex> lock(epoch_mu);
+
+                    if (curr_epoch != s_epoch.load(std::memory_order_acquire)) {
+                        status = CORFU_ERR_SEALED_PROTO_TYPE;
+                    } else {
+                        KVMap::const_accessor acc;
+                        if (!kv_store.find(acc, log_idx)) {
+                            status = CORFU_UNWRITTEN_PROTO_TYPE;
+                        } else if (acc->second.second) {
+                            status = CORFU_DELETED_PROTO_TYPE;
+                        } else {
+                            content = acc->second.first;
+                        }
+                    }
+                }
+
+                hdr->proto_type = htons(status);
+                if (status != CORFU_STORE_READ_PROTO_TYPE) {
+                    sendto(send_socket, hdr, size_of_hdr, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
                 } else {
-                    hdr->proto_type = htons(CORFU_STORE_READ_PROTO_TYPE);
-                    std::string content = acc->second.first;
-                    
-                    uint64_t allocated_packet_size = size_of_hdr + content.size() + 1;
-                    std::unique_ptr<char[]> out_packet = std::make_unique<char[]>(allocated_packet_size);
-                    memcpy(out_packet.get(), hdr, size_of_hdr);
-                    memcpy(out_packet.get() + size_of_hdr, content.c_str(), content.size() + 1);
+                    size_t size_of_reply = get_corfu_read_reply_size();
+                    struct corfu_read_reply read_reply{};
+                    read_reply.entry_size = htonl(static_cast<uint32_t>(content.size()));
 
-                    server_addr.sin_port = htons(recv_port);
-                    server_addr.sin_addr.s_addr = client_ip;
-                    sendto(send_socket, out_packet.get(), allocated_packet_size, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                    uint64_t out_size = size_of_hdr + size_of_reply + content.size();
+                    std::unique_ptr<char[]> out_packet = std::make_unique<char[]>(out_size);
+                    memcpy(out_packet.get(), hdr, size_of_hdr);
+                    memcpy(out_packet.get() + size_of_hdr, &read_reply, size_of_reply);
+                    memcpy(out_packet.get() + size_of_hdr + size_of_reply, content.data(), content.size());
+                    sendto(send_socket, out_packet.get(), out_size, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
                 }
                 break;
             }
             case CORFU_TRIM_PROTO_TYPE: {
                 spdlog::info("storage {} got a trim req from client", ssid);
-                struct corfu_append* trim_entry = (struct corfu_append*)(buf + sizeof(struct corfu_cli_header));
+                struct corfu_trim* trim_entry = (struct corfu_trim*)(buf + sizeof(struct corfu_cli_header));
                 uint32_t log_idx = ntohl(trim_entry->log_idx);
                 
                 KVMap::accessor acc;
                 if (kv_store.find(acc, log_idx)) {
-                    acc->second.second = true; 
+                    acc->second.second = true;
                 }
 
                 size_t size_of_hdr = get_corfu_storage_header_size();
                 struct corfu_storage_header* hdr = (struct corfu_storage_header*)(buf);
                 hdr->proto_type = htons(CORFU_ACK_PROTO_TYPE);
+                hdr->req_id = htonl(req_id);
                 
-                server_addr.sin_port = htons(recv_port);
-                server_addr.sin_addr.s_addr = client_ip;
                 sendto(send_socket, buf, size_of_hdr + 1, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
                 break;
             }
             case CORFU_SEAL_PROTO_TYPE: {
                 spdlog::info("storage {} got a seal req from client", ssid);
-                struct corfu_seal* seal_entry = (struct corfu_seal*)(buf + sizeof(struct corfu_cli_header));
+                auto* seal_entry = reinterpret_cast<struct corfu_seal*>(buf + sizeof(struct corfu_cli_header));
                 uint32_t new_epoch = ntohl(seal_entry->curr_epoch);
-                
-                if (new_epoch > this->s_epoch) {
-                    this->s_epoch = new_epoch; // this node is now sealed against older epochs
+
+                uint32_t final_epoch = 0;
+                uint64_t final_mark = 0;
+                {
+                    // Exclusive lock: waits for all in-flight appends/reads to finish
+                    std::unique_lock<std::shared_mutex> lock(epoch_mu);
+
+                    uint32_t cur = s_epoch.load(std::memory_order_relaxed);
+                    if (new_epoch > cur) {
+                        s_epoch.store(new_epoch, std::memory_order_release);
+                        cur = new_epoch;
+                    }
+                    final_epoch = cur;
+                    final_mark = mark.load(std::memory_order_acquire);
                 }
 
                 size_t size_of_hdr = get_corfu_storage_header_size();
-                struct corfu_storage_header* hdr = (struct corfu_storage_header*)(buf);
-                hdr->proto_type = htons(CORFU_ACK_PROTO_TYPE);
-                
-                server_addr.sin_port = htons(recv_port);
-                server_addr.sin_addr.s_addr = client_ip;
-                sendto(send_socket, buf, size_of_hdr + 1, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
+                size_t size_of_reply = get_corfu_seal_reply_size();
+                auto* hdr = reinterpret_cast<struct corfu_storage_header*>(buf);
+                auto* seal_reply = reinterpret_cast<struct corfu_seal_reply*>(buf + size_of_hdr);
+
+                hdr->proto_type = htons(CORFU_SEALED_PROTO_TYPE);
+                hdr->req_id = htonl(req_id);
+                seal_reply->ssid = htonl(static_cast<int32_t>(ssid));
+                seal_reply->sealed_epoch = htonl(final_epoch);
+                seal_reply->highest_addr = htonl(static_cast<uint32_t>(final_mark));
+
+                sendto(send_socket, buf, size_of_hdr + size_of_reply, 0, (struct sockaddr*)&server_addr, sizeof(server_addr));
                 break;
             }
             default: {

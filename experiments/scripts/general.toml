@@ -10,7 +10,7 @@ run_scalog_compilation = "False"
 # Indicates how much logging information we want printed to the terminal
 # Most common log levels to use are "1" for debugging mode (prints everything)
 # and "6" (which only prints critical print statements - use for getting actual numbers)
-log_level = 6
+log_level = 1
 # How long the system should be sending packets before we collect statistics 
 warm_up = 5 # seconds
 # How long the system should be sending packets after we collect statistics 
@@ -43,7 +43,7 @@ append_store_threads = 0
 
 
 [[experiment]]
-num_client_threads = 200
+num_client_threads = 10
 general_json_name = "testingstuffz"
 protocol_name = "corfu"
 message_size = 100 # bytes

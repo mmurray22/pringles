@@ -6,21 +6,21 @@
 #                     include_directories : inc,
 #                     dependencies: [yaml_cpp, spdlog],
 #                     link_with : pringleslib)
-pringles_cli = executable('cli', 'pringles_cli.cpp',
-                          include_directories : inc,
-                          dependencies: [yaml_cpp, spdlog, tbb_dep],
-                          link_with : pringleslib,
-                          link_args: ['-static-libstdc++', '-static-libgcc'])
-pringles_switch = executable('switch', 'pringles_switch.cpp',
-                          include_directories : inc,
-                          dependencies: [yaml_cpp, spdlog, tbb_dep],
-                          link_with : pringleslib,
-                          link_args: ['-static-libstdc++', '-static-libgcc'])
-pringles_stor = executable('stor', 'pringles_stor.cpp',
-                          include_directories : inc,
-                          dependencies: [yaml_cpp, spdlog, tbb_dep],
-                          link_with : pringleslib,
-                          link_args: ['-static-libstdc++', '-static-libgcc'])
+#pringles_cli = executable('cli', 'pringles_cli.cpp',
+#                          include_directories : inc,
+#                          dependencies: [yaml_cpp, spdlog, tbb_dep],
+#                          link_with : pringleslib,
+#                          link_args: ['-static-libstdc++', '-static-libgcc'])
+#pringles_switch = executable('switch', 'pringles_switch.cpp',
+#                          include_directories : inc,
+#                          dependencies: [yaml_cpp, spdlog, tbb_dep],
+#                          link_with : pringleslib,
+#                          link_args: ['-static-libstdc++', '-static-libgcc'])
+#pringles_stor = executable('stor', 'pringles_stor.cpp',
+#                          include_directories : inc,
+#                          dependencies: [yaml_cpp, spdlog, tbb_dep],
+#                          link_with : pringleslib,
+#                          link_args: ['-static-libstdc++', '-static-libgcc'])
 #pringles_cli = executable('net_cli', 'net_cli.cpp',
 #                          include_directories : inc,
 #                          dependencies: [yaml_cpp, spdlog, tbb_dep],
@@ -42,18 +42,22 @@ pringles_stor = executable('stor', 'pringles_stor.cpp',
 #                          include_directories : inc,
 #                          dependencies: [yaml_cpp, spdlog, tbb_dep],
  #                         link_with : pringleslib)
-corfu_cli = executable('corfu_cli', 'corfu_cli.cpp', generated,
+corfu_cli = executable('corfu_cli', 'corfu_cli.cpp',
                           include_directories : inc,
                           dependencies: [yaml_cpp, spdlog, tbb_dep],
                           link_with : pringleslib)
-corfu_stor = executable('corfu_stor', 'corfu_stor.cpp', generated,
+corfu_stor = executable('corfu_stor', 'corfu_stor.cpp',
                           include_directories : inc,
                           dependencies: [yaml_cpp, spdlog, tbb_dep],
                           link_with : pringleslib)
-corfu_seq = executable('corfu_seq', 'corfu_seq.cpp', generated,
+corfu_seq = executable('corfu_seq', 'corfu_seq.cpp',
                           include_directories : inc,
                           dependencies: [yaml_cpp, spdlog, tbb_dep],
                           link_with : pringleslib)
+corfu_aux = executable('corfu_aux', 'corfu_aux.cpp',
+                          include_directories : inc,
+                          dependencies: [yaml_cpp, spdlog, tbb_dep],
+                          link_with : pringleslib)                  
 #                          link_with : pringleslib,
 #                          link_args: ['-static-libstdc++', '-static-libgcc'])
 #pringles_seq = executable('net_seq', 'net_seq.cpp',

@@ -238,6 +238,7 @@ def generate_corfu_yaml_config(base_config, corfu_config, entity_ip, entity_type
     # Map the arrays of IPs, ensuring they are quoted strings in the YAML
     cli_ips = [QuotedString(ip) for ip in net_params.get('cli_ips', [])]
     seq_ip = QuotedString(net_params['seq_ip'])
+    aux_ip = QuotedString(net_params['aux_ip'])
     stor_ips = [QuotedString(ip) for ip in net_params.get('stor_ips', [])]
 
     yaml_config = {
@@ -245,6 +246,7 @@ def generate_corfu_yaml_config(base_config, corfu_config, entity_ip, entity_type
         'cli_ips': cli_ips,
         'stor_ips': stor_ips,
         'seq_ip': seq_ip,
+        'aux_ip': aux_ip,
         'send_port': QuotedString(send_port),
         'recv_port': QuotedString(recv_port),
         'num_client_threads': general_exp_params['num_client_threads'],
@@ -268,7 +270,8 @@ def generate_corfu_yaml_config(base_config, corfu_config, entity_ip, entity_type
 
         # not sure i need this we'll see
         'seq_recv_port': QuotedString(net_params['seq_recv_port']),
-        'stor_recv_port': QuotedString(net_params['stor_recv_port'])
+        'stor_recv_port': QuotedString(net_params['stor_recv_port']),
+        'aux_recv_port': QuotedString(net_params['aux_recv_port'])
     }
 
         # --- Client Specific Fields ---
@@ -2433,9 +2436,12 @@ def run_experiment_cycle_corfu(base_config, corfu_config_file, exp_index, local_
         seq_net_if = config['network_setup']['seq_net_if']
         all_server_ips = config['network_setup']['stor_ips']
         server_net_ifs = config['network_setup']['stor_net_ifs']
+        aux_ip = config['network_setup']['aux_ip']
+        aux_net_if = config['network_setup']['aux_net_if']
         path_client = f"{corfu_base}" + config['program_paths']['path_client']
         path_server = f"{corfu_base}" + config['program_paths']['path_server']
         path_sequencer = f"{corfu_base}" + config['program_paths']['path_sequencer']
+        path_auxiliary = f"{corfu_base}" + config['program_paths']['path_auxiliary']
 
         all_corfu_hosts = set(client_ips + all_server_ips + [seq_ip])
 
@@ -2457,6 +2463,8 @@ def run_experiment_cycle_corfu(base_config, corfu_config_file, exp_index, local_
         server_log_files = {} # MODIFIED: Dictionary to store the log file name for each server
         seq_processes = []
         seq_log_files = {} # MODIFIED: Dictionary to store the log file name for each server
+        aux_processes = []
+        aux_log_files = {} # MODIFIED: Dictionary to store the log file name for each server
 
         try:
             use_storage = config['experiment_parameters']['use_storage']
@@ -2522,12 +2530,59 @@ def run_experiment_cycle_corfu(base_config, corfu_config_file, exp_index, local_
                 print(f"\nWaiting {SERVER_START_DELAY} seconds for storage servers to initialize...")
                 time.sleep(SERVER_START_DELAY)
 
+            # auxiliary
+            print("\n--- Starting Auxiliary ---")
+            aux_config_filename = f"aux_config_{json_output_name}.yaml" # Unique filename
+            aux_port_offset = len(all_server_ips) * 2
+
+            aux_config = generate_corfu_yaml_config(
+                base_config=base_config,
+                corfu_config=config,
+                entity_ip=aux_ip,
+                entity_type="auxiliary",
+                port_offset=aux_port_offset,
+                send_port=send_port,
+                recv_port=recv_port,
+                network_interface=aux_net_if
+            )
+
+            aux_exec = os.path.basename(path_auxiliary) # Use the basename remotely
+            kill_process(aux_exec, ssh_key, ssh_user, seq_ip)
+
+            # Write YAML file locally
+            with open(aux_config_filename, 'w') as f:
+                yaml.dump(aux_config, f, default_flow_style=False)
+            print(f"Generated auxiliary config: {aux_config_filename}")
+
+            # TRANSFER THE YAML CONFIG FILE TO THE REMOTE SERVER
+            if not transfer_file(aux_config_filename, aux_ip, ssh_user, ssh_key):
+                raise Exception(f"Failed to transfer config to server {aux_ip}")
+            if not transfer_file(path_auxiliary, aux_ip, ssh_user, ssh_key):
+                raise Exception(f"Failed to transfer auxiliary binary to switch {aux_ip}")
+                
+            # Start remote process
+            exec_aux_filepath = "sudo ~/" + aux_exec
+            prefix = "auxiliary"
+            process, log_filename = execute_remote_command(aux_ip, exec_aux_filepath, aux_config_filename, ssh_key, ssh_user, exp_index, prefix) # MODIFIED: Get log filename
+            if process:
+                aux_processes.append(process)
+                aux_log_files[aux_ip] = log_filename # MODIFIED: Store log filename
+            else:
+                raise Exception(f"Failed to start auxiliary process on {ip}")
+
+            if not aux_processes:
+                raise Exception("No auxiliaries were successfully started.")
+
+            # --- 8. Wait for auxiliary to Initialize --- TODO
+            print(f"\nWaiting {SWITCH_START_DELAY} seconds for auxiliary to initialize...")
+            time.sleep(SWITCH_START_DELAY)
+
             # --- 7. Generate Sequencer Configuration and Start Process --- # TODO
             only_storage = config['experiment_parameters']['just_storage']
             if not only_storage:
                 print("\n--- Starting Sequencer ---")
                 seq_config_filename = f"seq_config_{json_output_name}.yaml" # Unique filename
-                seq_port_offset = len(all_server_ips) * 2
+                seq_port_offset = len(all_server_ips) * 3
 
                 seq_config = generate_corfu_yaml_config(
                     base_config=base_config,
@@ -2577,7 +2632,7 @@ def run_experiment_cycle_corfu(base_config, corfu_config_file, exp_index, local_
                 if i == num_clients:
                     break
                 config_filename = f"client_config_{json_output_name}_{i}.yaml" # Unique filename
-                client_port_offset = len(all_server_ips) * 3
+                client_port_offset = len(all_server_ips) * 4
                 interface = cli_net_ifs[i] if i < len(cli_net_ifs) else cli_net_ifs[0]
                 client_config = generate_corfu_yaml_config(
                     base_config=base_config,
@@ -2704,6 +2759,15 @@ def run_experiment_cycle_corfu(base_config, corfu_config_file, exp_index, local_
                         local_results_dir
                     )
 
+            for ip, log_filename in aux_log_files.items():
+                copy_log_file_back(
+                    aux_ip,
+                    ssh_user,
+                    ssh_key,
+                    log_filename,
+                    local_results_dir
+                )
+
             if not only_storage:
                 for ip, log_filename in seq_log_files.items():
                     copy_log_file_back(
@@ -2751,7 +2815,7 @@ def run_experiment_cycle_corfu(base_config, corfu_config_file, exp_index, local_
 
                 print("Sequencer processes are assumed to exit on their own after the client terminates.") # TODO
 
-            cleanup_remote_yaml_files(all_corfu_hosts, ssh_key, ssh_user)
+            # cleanup_remote_yaml_files(all_corfu_hosts, ssh_key, ssh_user)
             for ip in all_corfu_hosts:
                 cleanup_remote_json_files(ip, ssh_key, ssh_user, json_output_name)
 

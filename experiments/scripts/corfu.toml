@@ -21,12 +21,19 @@ seq_ip = "10.10.0.12"
 # This is the network interface the software switch uses to send/receive
 seq_net_if = "ens4"
 
+####### Auxiliary Network information ########
+# This is the IP address of the sequencer
+aux_ip = "10.10.0.12"
+# This is the network interface the software switch uses to send/receive
+aux_net_if = "ens4"
+
 ####### Port Information ########
 recv_port = "30005"
 send_port = "30004"
 
 stor_recv_port = "60008"
 seq_recv_port = "60009"
+aux_recv_port = "60007"
 
 # SSH key 
 ssh_key = "home/corfu-vm/ssh/gcp_cloudlab"
@@ -46,6 +53,9 @@ server_binary = "corfu_stor"
 # This is the full path to the sequencer binary that will be run on the sequencer
 path_sequencer = "/pringles/build/experiments/unit_tests/corfu_seq"
 sequencer_binary = "corfu_seq"
+# This is the full path to the auxiliary binary that will be run on the auxiliary
+path_auxiliary = "/pringles/build/experiments/unit_tests/corfu_aux"
+auxiliary_binary = "corfu_aux"
 # Boolean indicating whether the install script should be run to install packages on all machines
 # Generally safe to set to "False"
 
