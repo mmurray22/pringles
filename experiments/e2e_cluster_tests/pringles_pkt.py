@@ -20,6 +20,7 @@ Typical one-packet test (switch in the path):
   host A:  python3 pringles_pkt.py read --dst 10.10.1.100 --ports 5001 --src-port 6002 --from appends.json -v
 """
 import argparse
+import itertools
 import json
 import os
 import select
@@ -276,9 +277,14 @@ def cmd_storage(a):
     print("storage stand-in on %s:%d (Ctrl-C to stop and print counters)" % (ip, port))
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # kill/timeout also prints counters
     t_last = time.time()
+    t_end = time.time() + a.duration if a.duration else None
+    sk.settimeout(0.5)
     try:
-        while True:
-            data, src = sk.recvfrom(MAX_UDP)
+        while t_end is None or time.time() < t_end:
+            try:
+                data, src = sk.recvfrom(MAX_UDP)
+            except socket.timeout:
+                continue
             reply = st.handle(data)
             if reply is not None:
                 sk.sendto(reply, src)                         # reply to the sender = the client, routed via the switch
@@ -288,6 +294,11 @@ def cmd_storage(a):
     except KeyboardInterrupt:
         pass
     print("STORAGE COUNTERS %s" % json.dumps(st.c), flush=True)
+    # Same lines as the C++ storage server prints at exit, so cluster_orchestration.py parses the stand-in unchanged
+    print("Storage server counter: %d" % st.c["appends"])
+    print("Storage bad pkts: %d, unsent acks: 0" % st.c["bad"])
+    print("Read server counter: %d" % st.c["reads"])
+    print("Read bad pkts: 0, unsent resps: 0, misses: %d, truncated: 0" % st.c["read_misses"], flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -298,7 +309,13 @@ def cmd_append(a):
     sk = open_socket(a.bind_ip, a.src_port)
     lat, acked, records, strays, timeouts = [], 0, [], 0, 0
     base_nonce = a.nonce_base if a.nonce_base is not None else (int(time.time() * 1000) & 0x7FFFFFFF)
-    for i in range(a.n):
+    t_start = time.monotonic()
+    t_end = t_start + a.duration if a.duration else None
+    sent = 0
+    for i in (itertools.count() if t_end else range(a.n)):
+        if t_end is not None and time.monotonic() >= t_end:
+            break
+        sent += 1
         nonce = (base_nonce + i) & 0xFFFFFFFF
         gsn = ((a.client_id << 32) | nonce) if a.direct else None
         pkt = build_append(nonce, a.payload_size, a.exp_type, a.stream_id, gsn=gsn)
@@ -317,24 +334,36 @@ def cmd_append(a):
         lat.append(us)
         acked += 1
         records.append({"nonce": nonce, "gsn": d["gsn"], "payload_size": a.payload_size, "latency_us": round(us, 1)})
-        if a.verbose or a.n <= 20:
+        if a.verbose or (a.n <= 20 and not a.duration):
             print("append %d: %s from %s  %.1f us%s" % (i, describe(d), d["src"], us, "" if d["canary_ok"] else "  <-- CANARY BAD"))
         if a.gap:
             time.sleep(a.gap)
     gsns = [r["gsn"] for r in records]
     dup = len(gsns) - len(set(gsns))
     mono = all(x < y for x, y in zip(gsns, gsns[1:]))
+    elapsed = time.monotonic() - t_start
     print("\nAPPEND SUMMARY sent=%d acked=%d timeouts=%d strays=%d unique_gsn=%d duplicate_gsn=%d increasing=%s zero_gsn=%d"
-          % (a.n, acked, timeouts, strays, len(set(gsns)), dup, mono, gsns.count(0)))
+          % (sent, acked, timeouts, strays, len(set(gsns)), dup, mono, gsns.count(0)))
     if lat:
         print("latency us: min %.1f p50 %.1f p99 %.1f max %.1f" % (min(lat), pct(lat, 50), pct(lat, 99), max(lat)))
     if a.save:
         with open(a.save, "w") as f:
             json.dump({"dst": a.dst, "direct": a.direct, "appends": records}, f, indent=1)
         print("saved %d acked appends -> %s" % (len(records), a.save))
+    if a.json_out:                                     # same fields as measure.cpp's Stats JSON
+        q = [pct(lat, p) for p in range(0, 101)] if lat else []
+        with open(a.json_out, "w") as f:
+            json.dump({"avg_latency": (sum(lat) / len(lat) / 1000.0) if lat else 0.0, "throughput": acked / elapsed if elapsed else 0.0,
+                       "sub_lat": 0, "batch_size": 1, "batch_on": False, "num_ops": acked, "thread_id": 0,
+                       "client_ip": a.bind_ip, "lat_samples": len(lat),
+                       "min_latency_us": min(lat) if lat else 0.0, "p50_latency_us": pct(lat, 50) if lat else 0.0,
+                       "p90_latency_us": pct(lat, 90) if lat else 0.0, "p99_latency_us": pct(lat, 99) if lat else 0.0,
+                       "p999_latency_us": pct(lat, 99.9) if lat else 0.0, "max_latency_us": max(lat) if lat else 0.0,
+                       "lat_quantiles_us": q, "timeouts": timeouts, "source": "pringles_pkt.py"}, f, indent=1)
+        print("wrote %s" % a.json_out)
     if gsns.count(0) and not a.direct:
         print("WARNING: GSN 0 came back: the switch did not sequence these (wrong type/exp_type, or no switch in the path?)")
-    sys.exit(0 if acked == a.n else 1)
+    sys.exit(0 if acked == sent else 1)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -497,6 +526,7 @@ def main(argv=None, quiet=False):
     s.add_argument("--bind", required=True, help="IP:PORT to listen on (the VIP and this replica's port)")
     s.add_argument("--truncate-ack", action="store_true", help="ack = headers + canary + nonce only")
     s.add_argument("--stats-every", type=float, default=0, help="print counters every N s")
+    s.add_argument("--duration", type=float, default=0, help="exit after N s (0 = run until Ctrl-C / SIGTERM)")
     s.add_argument("-v", "--verbose", action="store_true")
 
     p = sub.add_parser("append", help="closed-loop appends")
@@ -513,6 +543,8 @@ def main(argv=None, quiet=False):
     p.add_argument("--client-id", type=int, default=1)
     p.add_argument("--nonce-base", type=int, default=None)
     p.add_argument("--save", default="appends.json", help="where to save acked (nonce, gsn) pairs ('' = don't)")
+    p.add_argument("--duration", type=float, default=0, help="append for N s instead of -n appends")
+    p.add_argument("--json-out", default="", help="write a Stats-style JSON (same fields as measure.cpp) for cluster_orchestration.py")
     p.add_argument("-v", "--verbose", action="store_true")
 
     r = sub.add_parser("read", help="point reads with replica fallback")

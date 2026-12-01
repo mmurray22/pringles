@@ -21,6 +21,7 @@
 #include "yaml-cpp/yaml.h"
 #include "utils.h"
 #include "spdlog/spdlog.h"
+#include <linux/filter.h>
 
 Network::Network(std::string socket_type,
                  uint64_t log_level,
@@ -683,7 +684,6 @@ bool Network::send_udp_packet(std::unique_ptr<char[]> send_packet,
         return false;
     }
   
-    ((struct ring_type*)(final_send_packet))->num_entries = htons(num_pkts); 
     char* actual_test_send = (char*)std::malloc(running_pkt_size);    
     memcpy(actual_test_send, final_send_packet, running_pkt_size);
     while (!terminate && !sent_all) {

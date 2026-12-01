@@ -23,6 +23,7 @@
 int main(int argc, char* argv[]) {
     if (argc < 2) {
         spdlog::critical("Not enough arguments provided! Need YAML file");
+	return 1;
     }
     std::string input_file = std::string(argv[1]);
     YAML::Node config = YAML::LoadFile(input_file);
