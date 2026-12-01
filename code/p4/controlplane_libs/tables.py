@@ -35,7 +35,7 @@ class P4Tables:
         self.lag_table = self.bfrt_info.table_get("$pre.lag")
         self.prune_table = self.bfrt_info.table_get("$pre.prune")
         self.mirror_cfg_table = self.bfrt_info.table_get("$mirror.cfg")
-	self.side = 1
+        self.side = 1
         self.list_of_types = list_of_types
         self.general_target = gc.Target(device_id=0, pipe_id=0xffff)
         self.pipe_target0 = gc.Target(device_id=0, pipe_id=0x00)
@@ -53,10 +53,10 @@ class P4Tables:
         mc.add_node(rid, xid, list_of_ports, mbr_lags)
         self.multicast_groups[key] = (self.global_group_id, mc)
         self.mgid_table.entry_add(self.pipe_targets[pipe_idx], [self.mgid_table.make_key([gc.KeyTuple('$MGID', (rid & 0xFFFF))])])
-	grp_id = self.global_group_id
-	self.global_group_id += 1
-	print("ADDED Multicast entry: Group ID - {}, Number of ports - {}, First port - {}".format(grp_id, len(list_of_ports), list_of_ports[0]))
-	return grp_id
+        grp_id = self.global_group_id
+        self.global_group_id += 1
+        print("ADDED Multicast entry: Group ID - {}, Number of ports - {}, First port - {}".format(grp_id, len(list_of_ports), list_of_ports[0]))
+        return grp_id
     
     ############# CONSTANT TABLES ################
     def setup_constants_table(self, 
@@ -96,15 +96,15 @@ class P4Tables:
         table_local_seq.entry_add(
                 self.pipe_targets[pipe_idx],
                 [table_local_seq.make_key([gc.KeyTuple('meta.ring_process', 0), 
-					   gc.KeyTuple('meta.append_g_zero', 0),
-					   gc.KeyTuple(CNTRL_VALID, 1)])],
+                                           gc.KeyTuple('meta.append_g_zero', 0),
+                                           gc.KeyTuple(CNTRL_VALID, 1)])],
                 [table_local_seq.make_data([], 'MyIngress{}.read_local'.format(pipe_idx))])
         # Append packet: Read current local sequence number
         table_local_seq.entry_add(
                 self.pipe_targets[pipe_idx],
                 [table_local_seq.make_key([gc.KeyTuple('meta.ring_process', TYPE_APPEND), 
-					   gc.KeyTuple('meta.append_g_zero', 1),
-					   gc.KeyTuple(CNTRL_VALID, 0)])],
+                                           gc.KeyTuple('meta.append_g_zero', 1),
+                                           gc.KeyTuple(CNTRL_VALID, 0)])],
                 [table_local_seq.make_data([], 'MyIngress{}.write_local'.format(pipe_idx))])
 
 
@@ -162,7 +162,7 @@ class P4Tables:
                                         gc.KeyTuple('meta.update_iteration', 0)]
                                        )],
                 [table_pkt_it.make_data([], 'MyIngress{}.get_it'.format(pipe_idx))])
-	table_pkt_it.entry_add(
+        table_pkt_it.entry_add(
                 self.pipe_targets[pipe_idx],
                 [table_pkt_it.make_key([gc.KeyTuple('meta.ring_process', TYPE_APPEND_RESP), 
                                         gc.KeyTuple(CNTRL_VALID, 0), 
@@ -350,7 +350,7 @@ class P4Tables:
                 [table_append_first.make_key([gc.KeyTuple('meta.ring_process', TYPE_APPEND),
                                   gc.KeyTuple('meta.append_g_zero', 1)])],
                 [table_append_first.make_data([], 'MyIngress{}.get_local_idx'.format(pipe_idx))])
-	# TYPE_APPEND, but already sequenced
+        # TYPE_APPEND, but already sequenced
         table_append_first.entry_add(
                 self.pipe_targets[pipe_idx],
                 [table_append_first.make_key([gc.KeyTuple('meta.ring_process', TYPE_APPEND),
@@ -362,7 +362,7 @@ class P4Tables:
                 [table_append_first.make_key([gc.KeyTuple('meta.ring_process', TYPE_APPEND_WAIT),
                                              gc.KeyTuple('meta.append_g_zero', 0)])],
                 [table_append_first.make_data([], 'MyIngress{}.wait_append'.format(pipe_idx))])
-	# TYPE_APPEND_RESP
+        # TYPE_APPEND_RESP
         table_append_first.entry_add(
                 self.pipe_targets[pipe_idx],
                 [table_append_first.make_key([gc.KeyTuple('meta.ring_process', TYPE_APPEND_RESP),
@@ -859,14 +859,14 @@ class P4Tables:
             self.pipe_targets[pipe_idx], 
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_CONTROL)])],
             [table_active_view.make_data([], "MyEgress{}.check_cntrl_view_change".format(pipe_idx))])
-	
-	# Trigger packet: If trigger packet is received, then view change marker gets set (but NOT view change status)
+        
+        # Trigger packet: If trigger packet is received, then view change marker gets set (but NOT view change status)
         table_active_view.entry_add(
             self.pipe_targets[pipe_idx], 
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_VIEW_TRIGGER)])],
             [table_active_view.make_data([], "MyEgress{}.check_accept_view_change".format(pipe_idx))])
 
-	# FinalizeView packet: If view packet is received, then view change marker gets set
+        # FinalizeView packet: If view packet is received, then view change marker gets set
         table_active_view.entry_add(
             self.pipe_targets[pipe_idx], 
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_VIEW_ACK)])],
@@ -886,8 +886,8 @@ class P4Tables:
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_CONTROL),
                                          gc.KeyTuple('meta.accept_view_change', 0)])],
             [table_active_view.make_data([], "MyEgress{}.unset_active_view".format(pipe_idx))])
-	
-	# Trigger packet: If trigger packet is received, then view change marker gets set (but NOT view change status)
+        
+        # Trigger packet: If trigger packet is received, then view change marker gets set (but NOT view change status)
         table_active_view.entry_add(
             self.pipe_targets[pipe_idx], 
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_VIEW_TRIGGER),
@@ -921,8 +921,8 @@ class P4Tables:
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_CONTROL),
                                          gc.KeyTuple('meta.accept_view_change', 0)])],
             [table_active_view.make_data([], "MyEgress{}.log_end_ts".format(pipe_idx))])
-	
-	# Trigger packet: If trigger packet is received, then view change marker gets set (but NOT view change status)
+        
+        # Trigger packet: If trigger packet is received, then view change marker gets set (but NOT view change status)
         table_active_view.entry_add(
             self.pipe_targets[pipe_idx], 
             [table_active_view.make_key([gc.KeyTuple('hdr.ethernet.type', TYPE_VIEW_TRIGGER),
@@ -959,9 +959,9 @@ class P4Tables:
             self.general_target, #self.pipe_targets[pipe_idx], 
             [table_mtr.make_key([gc.KeyTuple('$METER_INDEX', 0)])],
             [table_mtr.make_data([gc.DataTuple('$METER_SPEC_CIR_PPS', int(rate_pps)),
-                          	  gc.DataTuple('$METER_SPEC_PIR_PPS', int(rate_pps)),
-                          	  gc.DataTuple('$METER_SPEC_CBS_PKTS', int(burst_pkts)),
-                          	  gc.DataTuple('$METER_SPEC_PBS_PKTS', int(burst_pkts))])])
+                                  gc.DataTuple('$METER_SPEC_PIR_PPS', int(rate_pps)),
+                                  gc.DataTuple('$METER_SPEC_CBS_PKTS', int(burst_pkts)),
+                                  gc.DataTuple('$METER_SPEC_PBS_PKTS', int(burst_pkts))])])
               
     ############# MULTICAST TABLES ################
     def setup_shard_multicast_groups(self, shard_to_port_gp, pipe_idx):
