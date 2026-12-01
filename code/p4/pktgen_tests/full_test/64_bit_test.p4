@@ -7,14 +7,10 @@
  ******************************************************************************/
 
 #include <core.p4>
-#if __TARGET_TOFINO__ == 2
-#include <t2na.p4>
-#else
 #include <tna.p4>
-#endif
 
-#include "../../common/64_bit_headers.p4"
-#include "../../common/util.p4"
+#include "/home/micah/pringles/code/p4/common/64_bit_headers.p4"
+#include "/home/micah/pringles/code/p4/common/util.p4"
 
 struct seq_pair_t { bit<32> hi; bit<32> lo; }
 
@@ -303,7 +299,7 @@ control MyIngress0(inout headers hdr,
 	    constants;
 	}
 	size = 1;
-	default_action = constants(1, 0, 0, 1, 0, 0);
+	default_action = constants(1, 0, 0, 0, 0, 0);
     }
 
     /**** ROUTING *****/
@@ -1041,7 +1037,7 @@ control MyIngress0(inout headers hdr,
 	}
 
 	if (meta.upper_ready_for_ack == 2 || (meta.lower_ready_for_ack == 1 && meta.upper_ready_for_ack == 1)) {
-	    bit<32> slot = get_ack_idx.execute(0);
+	    bit<32> slot = (bit<32>)(hdr.append.lower_g_idx[15:0]); //get_ack_idx.execute(0);
 	    meta.ack_ready = check_ack.execute(slot);
 	    if (meta.ring_process == TYPE_APPEND_RESP && meta.ack_ready == 1) {
 		bit<32> status = write_upper_replicated_seq_no.execute(0); // TODO TODO
@@ -1257,7 +1253,7 @@ control MyIngress1(inout headers hdr,
 	    constants;
 	}
 	size = 1;
-	default_action = constants(1, 0, 0, 1, 0, 0);
+	default_action = constants(1, 0, 0, 0, 0, 0);
     }
 
     /**** ROUTING *****/
@@ -1997,7 +1993,7 @@ control MyIngress1(inout headers hdr,
 	}
 	
 	if (meta.upper_ready_for_ack == 2 || (meta.lower_ready_for_ack == 1 && meta.upper_ready_for_ack == 1)) {
-	    bit<32> slot = get_ack_idx.execute(0);
+	    bit<32> slot = (bit<32>)(hdr.append.lower_g_idx[15:0]); //get_ack_idx.execute(0);
 	    meta.ack_ready = check_ack.execute(slot);
 	    if (meta.ring_process == TYPE_APPEND_RESP && meta.ack_ready == 1) {
 		bit<32> status = write_upper_replicated_seq_no.execute(0); // TODO TODO

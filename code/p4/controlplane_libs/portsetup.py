@@ -14,7 +14,7 @@ class PortSetup:
         self.logger = logger
         self.ports = []
 
-    def port_setup(self, target, port, use_loopback, port_speed, port_fec):
+    def port_setup(self, target, port, use_loopback, port_speed, port_fec, port_an=None):
         self.logger.info("Test Port cfg table add and read operations")
         self.logger.info("PortCfgTest: Adding entry for port %d", port)
         if use_loopback:
@@ -28,15 +28,17 @@ class PortSetup:
                                             gc.DataTuple('$PORT_ENABLE', bool_val=True),
                                             gc.DataTuple('$LOOPBACK_MODE', str_val="BF_LPBK_MAC_NEAR")])])
         else:
+            data_list = [gc.DataTuple('$SPEED', str_val=port_speed), 
+                         gc.DataTuple('$FEC', str_val=port_fec),
+                         gc.DataTuple('$TX_MTU', 9000),
+                         gc.DataTuple('$RX_MTU', 9000),
+                         gc.DataTuple('$PORT_ENABLE', bool_val=True)]
+            if port_an:
+                data_list.append(gc.DataTuple('$AUTO_NEGOTIATION', str_val=port_an))
             self.port_table.entry_add(
                 target,
                 [self.port_table.make_key([gc.KeyTuple('$DEV_PORT', port)])],
-                [self.port_table.make_data([gc.DataTuple('$SPEED', str_val=port_speed),
-                                            gc.DataTuple('$FEC', str_val=port_fec),
-                                            gc.DataTuple('$TX_MTU', 9000),
-                                            gc.DataTuple('$RX_MTU', 9000),
-                                            gc.DataTuple('$PORT_ENABLE', bool_val=True)])])
-                                            #gc.DataTuple('$N_LANES', 4)])])
+                [self.port_table.make_data(data_list)])
 
     def store_all_ports(self, loop_ports, no_loop_ports):
         self.ports = sorted(list(loop_ports | no_loop_ports))

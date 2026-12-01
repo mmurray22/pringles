@@ -55,6 +55,11 @@ CONST_MAC_DST = "00:90:fb:70:65:71"
 CONST_MAC_SRC = "00:25:90:53:e6:00"
 CONST_IP = "10.229.49.9"
 pkt_gen_app_id = 0
+PKTGEN_APP_CFG = "$PKTGEN_APPLICATION_CFG"  # ADDED Dec 1: SDE 9.4 BFRT names (defaults); runTest switches to tf1.pktgen.* via the YAML
+PKTGEN_PKT_BUFFER = "$PKTGEN_PKT_BUFFER"  # ADDED Dec 1
+PKTGEN_PORT_CFG = "$PKTGEN_PORT_CFG"  # ADDED Dec 1
+PKTGEN_TIMER_ACTION = "$PKTGEN_TRIGGER_TIMER_PERIODIC"  # ADDED Dec 1
+
 timeout_app_id = 2
 cpu_port = 192
 
@@ -94,7 +99,7 @@ class ViewChangeTest(BfRuntimeTest):
         BfRuntimeTest.setUp(self, client_id, p4_program_name)
     
     ###################### PORT SETUP ##############################
-    def setup_all_switch_ports(self, target, pipes_cfg, port_speed, port_fec, portSetup):
+    def setup_all_switch_ports(self, target, pipes_cfg, port_speed, port_fec, portSetup, port_an=None):
         loop_ports = set()
         no_loop_ports = set()
         for pipe_cfg in pipes_cfg:
@@ -118,7 +123,7 @@ class ViewChangeTest(BfRuntimeTest):
         for i in loop_ports:
             portSetup.port_setup(target, i, True, port_speed, port_fec)
         for i in no_loop_ports:
-            portSetup.port_setup(target, i, False, port_speed, port_fec)
+            portSetup.port_setup(target, i, False, port_speed, port_fec, port_an)
         portSetup.store_all_ports(loop_ports, no_loop_ports)
 
     ###################### CONTROL PLANE RUNTIME ##############################3
@@ -149,9 +154,9 @@ class ViewChangeTest(BfRuntimeTest):
     
     def setup_timer_pkt_gen(self, bfrt_info, target, dstAddr, srcAddr, ip_addr, payload_size, cpu_interface, duration, nsperpkt, pipe_id, exp_type, switch_id, src_ip=None, dport=1234, sport=5678):
         logger.info("=============== Testing Packet Generator trigger by Timer ===============")
-        pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
-        pktgen_pkt_buffer_table = bfrt_info.table_get("$PKTGEN_PKT_BUFFER")
-        pktgen_port_cfg_table = bfrt_info.table_get("$PKTGEN_PORT_CFG")
+        pktgen_app_cfg_table = bfrt_info.table_get(PKTGEN_APP_CFG)
+        pktgen_pkt_buffer_table = bfrt_info.table_get(PKTGEN_PKT_BUFFER)
+        pktgen_port_cfg_table = bfrt_info.table_get(PKTGEN_PORT_CFG)
 
         # timer pktgen app_id = 1 one shot 0
         app_id = pkt_gen_app_id
@@ -160,7 +165,7 @@ class ViewChangeTest(BfRuntimeTest):
         packed_ip = socket.inet_aton(ip_addr)
         ip_int = struct.unpack("!I", packed_ip)[0]
 
-        ip_hdr = IP(dst=ip_addr) if src_ip is None else IP(dst=ip_addr, src=src_ip)
+        ip_hdr = IP(dst=ip_addr, proto=17) if src_ip is None else IP(dst=ip_addr, src=src_ip, proto=17)
         p = Ether(dst=dstAddr, src=srcAddr, type=TYPE_IP)/ \
             ip_hdr/ \
             UDP(dport=dport, sport=sport, chksum=0)/ \
@@ -181,6 +186,7 @@ class ViewChangeTest(BfRuntimeTest):
             Raw(load=payload)
         p.show()
         raw_p = bytes(p)
+        logger.info("pktgen template: IP proto byte = {} (want 17), first 42 bytes = {}".format(raw_p[23], raw_p[:42].hex()))
         pktlen = len(raw_p) #92 bytes: ethernet + ip + udp + ring_type + append
         logger.info("Length of the packet being sent is: {}".format(pktlen))
 
@@ -195,10 +201,12 @@ class ViewChangeTest(BfRuntimeTest):
             logger.info("configure forwarding table")
             # Enable packet generation on the port
             logger.info("enable pktgen port")
-            pktgen_port_cfg_table.entry_add(
-                target,
-                [pktgen_port_cfg_table.make_key([gc.KeyTuple('dev_port', src_port)])],
-                [pktgen_port_cfg_table.make_data([gc.DataTuple('pktgen_enable', bool_val=True)])])
+            port_key = [pktgen_port_cfg_table.make_key([gc.KeyTuple('dev_port', src_port)])]
+            port_data = [pktgen_port_cfg_table.make_data([gc.DataTuple('pktgen_enable', bool_val=True)])]
+            try:
+                pktgen_port_cfg_table.entry_add(target, port_key, port_data)
+            except Exception:
+                pktgen_port_cfg_table.entry_mod(target, port_key, port_data)
 
             # Configure the packet generation timer application
             logger.info("configure pktgen application")
@@ -217,17 +225,24 @@ class ViewChangeTest(BfRuntimeTest):
                                                    gc.DataTuple('batch_counter', 0),
                                                    gc.DataTuple('pkt_counter', 0),
                                                    gc.DataTuple('trigger_counter', 0)],
-                                                  '$PKTGEN_TRIGGER_TIMER_PERIODIC') # PERIODIC ONE_SHOT
-            pktgen_app_cfg_table.entry_add(
-                target,
-                [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', app_id)])],
-                [data])
-            logger.info("configure packet buffer")
-            pktgen_pkt_buffer_table.entry_add(
-                target,
-                [pktgen_pkt_buffer_table.make_key([gc.KeyTuple('pkt_buffer_offset', buff_offset),
-                                                   gc.KeyTuple('pkt_buffer_size', pktlen)])],
-                [pktgen_pkt_buffer_table.make_data([gc.DataTuple('buffer', raw_p)])])
+                                                  PKTGEN_TIMER_ACTION) # PERIODIC ONE_SHOT
+            app_key = [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', app_id)])]
+            try:
+                pktgen_app_cfg_table.entry_add(target, app_key, [data])
+                logger.info("configure packet buffer")
+            except gc.BfruntimeRpcException:
+                pktgen_app_cfg_table.entry_mod(target, app_key, [data])
+
+            buff_key = [pktgen_pkt_buffer_table.make_key([gc.KeyTuple('pkt_buffer_offset', buff_offset), gc.KeyTuple('pkt_buffer_size', pktlen)])]
+            buff_data = pktgen_pkt_buffer_table.make_data([gc.DataTuple('buffer', bytearray(raw_p))])
+            try:
+                pktgen_pkt_buffer_table.entry_add(target, buff_key, [buff_data])
+                logger.info("configure packet buffer")
+            except gc.BfruntimeRpcException:
+                pktgen_pkt_buffer_table.entry_mod(target, buff_key, [buff_data])
+
+
+
         except gc.BfruntimeRpcException as e:
             logger.info(e)
             raise e
@@ -236,7 +251,7 @@ class ViewChangeTest(BfRuntimeTest):
     
     def enable_timer_pkt_gen(self, bfrt_info, target):
         logger.info("=============== Testing Packet Generator trigger by Timer ===============")
-        pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
+        pktgen_app_cfg_table = bfrt_info.table_get(PKTGEN_APP_CFG)
 
         # timer pktgen app_id = 1 one shot 0
         app_id = pkt_gen_app_id
@@ -246,7 +261,7 @@ class ViewChangeTest(BfRuntimeTest):
                 target,
                 [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', app_id)])],
                 [pktgen_app_cfg_table.make_data([gc.DataTuple('app_enable', bool_val=True)],
-                                                 '$PKTGEN_TRIGGER_TIMER_PERIODIC')]
+                                                 PKTGEN_TIMER_ACTION)]
             )
         except gc.BfruntimeRpcException as e:
             logger.info(e)
@@ -256,7 +271,7 @@ class ViewChangeTest(BfRuntimeTest):
     
     def disable_timer_pkt_gen(self, bfrt_info, target):
         logger.info("=============== Testing Packet Generator trigger by Timer ===============")
-        pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
+        pktgen_app_cfg_table = bfrt_info.table_get(PKTGEN_APP_CFG)
 
         # timer pktgen app_id = 1 one shot 0
         app_id = pkt_gen_app_id
@@ -266,7 +281,7 @@ class ViewChangeTest(BfRuntimeTest):
                 target,
                 [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', app_id)])],
                 [pktgen_app_cfg_table.make_data([gc.DataTuple('app_enable', bool_val=False)],
-                                                 '$PKTGEN_TRIGGER_TIMER_PERIODIC')]
+                                                 PKTGEN_TIMER_ACTION)]
             )
         except gc.BfruntimeRpcException as e:
             logger.info(e)
@@ -600,9 +615,9 @@ class ViewChangeTest(BfRuntimeTest):
 
     # Runtime per pipe maintenance which collects data from each pipe and manages the view change
     def pipe_pktgen_runtime(self, bfrt_info, targets, duration, active_pipes):
-        pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
+        pktgen_app_cfg_table = bfrt_info.table_get(PKTGEN_APP_CFG)
         first = [True, True]
-        extra_telemetry = False
+        extra_telemetry = True
         failed = False
         disable = True
 
@@ -659,7 +674,7 @@ class ViewChangeTest(BfRuntimeTest):
                         target,
                         [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', pkt_gen_app_id)])],
                         {"from_hw": True},
-                        pktgen_app_cfg_table.make_data([gc.DataTuple('pkt_counter')], '$PKTGEN_TRIGGER_TIMER_PERIODIC', get=True)
+                        pktgen_app_cfg_table.make_data([gc.DataTuple('pkt_counter')], PKTGEN_TIMER_ACTION, get=True)
                     )
                     t_pg = time.time()
                     data_dict = next(resp)[0].to_dict()
@@ -677,9 +692,6 @@ class ViewChangeTest(BfRuntimeTest):
                     upper_commit_seq = self.get_register_number(bfrt_info, targets[pipe_id], high_rep_reg_name)
                     lower_commit_seq = self.get_register_number(bfrt_info, targets[pipe_id], low_rep_reg_name)
                     print("Highest committed sequence number components: {} upper and {} lower".format(upper_commit_seq, lower_commit_seq))
-
-                   
-                    # measure size of ack count table TODO
                     #ack_name = "MyIngress{}.ack_array".format(pipe_id)
                     #ack_res = self.get_full_register(bfrt_info, targets[pipe_id], ack_name)
                     #logger.info("[IN PROGRESS] Number of pending acks: {}".format(ack_res))
@@ -761,7 +773,7 @@ class ViewChangeTest(BfRuntimeTest):
                 target,
                 [pktgen_app_cfg_table.make_key([gc.KeyTuple('app_id', pkt_gen_app_id)])],
                 {"from_hw": True},
-                pktgen_app_cfg_table.make_data([gc.DataTuple('pkt_counter')], '$PKTGEN_TRIGGER_TIMER_PERIODIC', get=True)
+                pktgen_app_cfg_table.make_data([gc.DataTuple('pkt_counter')], PKTGEN_TIMER_ACTION, get=True)
             )
             data_dict = next(resp)[0].to_dict()
             self.final_pktgen_count = data_dict["pkt_counter"]
@@ -784,6 +796,14 @@ class ViewChangeTest(BfRuntimeTest):
         filepath = "/tmp/switch_config.yaml"
         logger.info(filepath)
         data = self.load_config(filepath)
+        global PKTGEN_APP_CFG, PKTGEN_PKT_BUFFER, PKTGEN_PORT_CFG, PKTGEN_TIMER_ACTION  # ADDED Dec 1
+        if data.get('pktgen_bfrt_names', 'old') == 'tf1':  # ADDED Dec 1: SDE 9.13.4 renamed the pktgen tables
+            PKTGEN_APP_CFG = "tf1.pktgen.app_cfg"  # ADDED Dec 1
+            PKTGEN_PKT_BUFFER = "tf1.pktgen.pkt_buffer"  # ADDED Dec 1
+            PKTGEN_PORT_CFG = "tf1.pktgen.port_cfg"  # ADDED Dec 1
+            PKTGEN_TIMER_ACTION = data.get('pktgen_timer_action', "trigger_timer_periodic")  # ADDED Dec 1: overridable
+        logger.info("pktgen BFRT names: {} {} {} {}".format(PKTGEN_APP_CFG, PKTGEN_PKT_BUFFER, PKTGEN_PORT_CFG, PKTGEN_TIMER_ACTION))  # ADDED Dec 1
+
         os.system("taskset -p -c 1 {}".format(os.getpid()))
         dev_number = data['device_number']
 
@@ -801,6 +821,7 @@ class ViewChangeTest(BfRuntimeTest):
 
         port_speed = data['port_speed']
         port_fec = data['port_fec']
+        port_an = data.get('port_an', None)
         cpu_interface = data['cpu_interface']
         self.cpu_interface = cpu_interface
         self.cntrl_socket = conf.L2socket(iface=cpu_interface)
@@ -861,7 +882,7 @@ class ViewChangeTest(BfRuntimeTest):
         buffer_time = 10
         total_time = duration + warmup + cooldown + buffer_time
         app_id = 0
-        pktgen_app_cfg_table = bfrt_info.table_get("$PKTGEN_APPLICATION_CFG")
+        pktgen_app_cfg_table = bfrt_info.table_get(PKTGEN_APP_CFG)
         
         self.view_change_time_breakdown = {0: {}, 1: {}}
         self.raw_et_over_time = {0: [], 1: []}
@@ -900,7 +921,7 @@ class ViewChangeTest(BfRuntimeTest):
         pipes_cfg = data['pipes']
 
         all_ports = [] 
-        self.setup_all_switch_ports(self.target, pipes_cfg, port_speed, port_fec, portSetup)
+        self.setup_all_switch_ports(self.target, pipes_cfg, port_speed, port_fec, portSetup, port_an)
         p4TableObj = []
 
         for pipe_cfg in pipes_cfg:
