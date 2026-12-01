@@ -148,3 +148,4 @@ experiments/e2e_cluster_tests/lib64
 experiments/e2e_cluster_tests/pyvenv.cfg
 experiments/pktgen_tests/pktgen_graphs/
 fucked_up_things_tofino_did/
+*.py2bak

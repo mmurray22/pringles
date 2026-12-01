@@ -67,7 +67,7 @@ class ViewChange:
         #self.timeout_app_id = timeout_app_id
 
         self.active_switches = active_switches
-	self.view_change_leader = view_change_switch
+        self.view_change_leader = view_change_switch
 
         # Logger
         self.logger = logger
@@ -91,13 +91,13 @@ class ViewChange:
     ##################################### Helper functions (TODO deduplicate) ############################
     def get_register_number(self, bfrt_info, target, register_name, idx, pipe_idx=0):
         reg_table = bfrt_info.table_get(register_name)
-	table_resp = reg_table.entry_get(
-	    target,
-	    [reg_table.make_key([gc.KeyTuple('$REGISTER_INDEX', idx)])],
-	    {"from_hw": True}
-	)
-	reg_data, _ = next(table_resp)
-	reg_data_dict = reg_data.to_dict()
+        table_resp = reg_table.entry_get(
+            target,
+            [reg_table.make_key([gc.KeyTuple('$REGISTER_INDEX', idx)])],
+            {"from_hw": True}
+        )
+        reg_data, _ = next(table_resp)
+        reg_data_dict = reg_data.to_dict()
         register_entry_name = register_name + ".f1"
         return reg_data_dict[register_entry_name][pipe_idx] if len(reg_data_dict[register_entry_name]) > 1 else reg_data_dict[register_entry_name][0]
    
@@ -105,7 +105,7 @@ class ViewChange:
     ##################################### Send View Change Packets ############################
     def send_start_view_change(self, upper_seq_no, lower_seq_no, prev_view):
         its = 0
-	pkts = []
+        pkts = []
         for active_switch_id in self.active_switches:
             pkt = Ether(dst=self.dstAddr, src=self.srcAddr, type=TYPE_VIEW_CHANGE)/ \
                   TriggerViewChange(leader_switch_id=self.view_change_leader,#self.switch_id, 
@@ -121,7 +121,7 @@ class ViewChange:
     def send_view_change_ack(self, highest_quorum_seq_no, members):
         upper_seq_no = (highest_quorum_seq_no >> 32) & 0xFFFFFFFF
         lower_seq_no = highest_quorum_seq_no & 0xFFFFFFFF
-	pkts = []
+        pkts = []
         
         for i in range(0, len(members)):
             pkt = Ether(dst=self.dstAddr, src=self.srcAddr, type=TYPE_VIEW_ACK)/ \
@@ -140,9 +140,9 @@ class ViewChange:
         if not (Ether in p and p[Ether].type in (TYPE_VIEW_CHANGE, TYPE_VIEW_ACK)):
             return False
         if TriggerViewChange in p:
-	    t = p[TriggerViewChange]
+            t = p[TriggerViewChange]
             return self.switch_id == self.view_change_leader
-    	if FinalizeViewChange in p:
+        if FinalizeViewChange in p:
             f = p[FinalizeViewChange]
             return self.switch_id == self.view_change_leader and f.current_ring_view == self.view
         return False
@@ -157,7 +157,7 @@ class ViewChange:
         elif ether_pkt[Ether].type == TYPE_VIEW_ACK:
             finalView = ether_pkt[FinalizeViewChange]
             with self.arr_lock:
-	    	self.received_finalize_view.append(finalView)
+                self.received_finalize_view.append(finalView)
                 self.last_finalize_reply = time.time()
                 self.rx_finalize = self.rx_finalize + 1
 
@@ -171,28 +171,28 @@ class ViewChange:
         members = []
         ring_idx = 0
         for p in view_pkts:
-	    if p[TriggerViewChange].current_ring_view < self.prev_view:
-	    	continue
+            if p[TriggerViewChange].current_ring_view < self.prev_view:
+                continue
             highest_seen_seq_no = ((p[TriggerViewChange].highest_seen_upper_seq_no & 0xFFFFFFFF) << 32) | (p[TriggerViewChange].highest_seen_lower_seq_no & 0xFFFFFFFF)
             if highest_quorum_seq_no is None or highest_seen_seq_no < highest_quorum_seq_no:
                 highest_quorum_seq_no = highest_seen_seq_no
-	
-	if highest_quorum_seq_no == None: # This means we have NO MEMBERS from the current ring??? 
-	    return (0, members)
+        
+        if highest_quorum_seq_no == None: # This means we have NO MEMBERS from the current ring??? 
+            return (0, members)
 
-	#members = sorted([pkt[TriggerViewChange].view_member_switch_id for pkt in view_pkts]) <-- No sorting in this case cause of weird topology
-	responders = set(p[TriggerViewChange].view_member_switch_id for p in view_pkts)
-	members = [s for s in self.active_switches if s in responders]
-	return (highest_quorum_seq_no, members)
+        #members = sorted([pkt[TriggerViewChange].view_member_switch_id for pkt in view_pkts]) <-- No sorting in this case cause of weird topology
+        responders = set(p[TriggerViewChange].view_member_switch_id for p in view_pkts)
+        members = [s for s in self.active_switches if s in responders]
+        return (highest_quorum_seq_no, members)
 
     #################### View Change Leader #################################
     def run_view_change(self, bfrt_info, target, pkt_it, duration, pipe_id, propose_new_view, prev_view, timeout_trigger, external_trigger):
         # Timeout has been surpassed, start the view change process!
         self.prev_view = prev_view
-	self.view = propose_new_view
-	
+        self.view = propose_new_view
+        
         # Send StartView packet 
-	if timeout_trigger:
+        if timeout_trigger:
             self.send_start_view_change(0, 0, prev_view)
             self.trigger_sent = time.time()
         sleep_time = .001
@@ -208,15 +208,15 @@ class ViewChange:
             time.sleep(0.0001)
 
         self.trigger_wait_end = time.time()
-	with self.arr_lock:
-	    list_of_start_view_pkts = self.received_start_view
+        with self.arr_lock:
+            list_of_start_view_pkts = self.received_start_view
             if len(list_of_start_view_pkts) < self.view_member_threshold:
                 error = "TRIGGER: DID NOT GET ENOUGH MEMBERS TO START THE VIEW"
                 self.logger.warn(error)
                 return (0, 0)
             (highest_seq_no, members) = self.prep_new_view(list_of_start_view_pkts)
         
-	if len(members) < self.view_member_threshold:
+        if len(members) < self.view_member_threshold:
             error = "PREPPING FINAL: DID NOT GET ENOUGH MEMBERS TO START THE VIEW"
             self.logger.warn(error)
             return (0, 0)
@@ -234,12 +234,12 @@ class ViewChange:
 
         #time.sleep(self.view_timeout)
         self.finalize_wait_end = time.time()
-	with self.arr_lock:
+        with self.arr_lock:
             list_of_finalize_view_pkts = self.received_finalize_view
             if len(list_of_finalize_view_pkts) < self.view_member_threshold:
                 error = "FINALIZE: DID NOT GET ENOUGH MEMBERS TO FINALIZE THE VIEW"
                 self.logger.warn(error)
                 return (0,0)
-	    self.received_start_view = []
+            self.received_start_view = []
             self.received_finalize_view = []
         return (self.view, highest_seq_no)
