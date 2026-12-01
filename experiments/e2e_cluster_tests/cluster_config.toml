@@ -1,4 +1,4 @@
-# cluster_config.toml -- input of cluster_orchestration.py (1 CloudLab Tofino + 2 c6525 hosts)
+uster_config.toml -- input of cluster_orchestration.py (1 CloudLab Tofino + 2 c6525 hosts)
 #
 # PART 1 = the same keys as orchestrator_config.toml, same meaning (they build the switch YAML exactly as before).
 # PART 2 = [cluster]: hosts, storage/client processes, their YAML templates, timing, sweep.
@@ -33,7 +33,7 @@ view_change_switch = 2
 trigger_wait_time = 5
 do_view_change = 0         # no view change in end-to-end runs
 do_ring_link_test = 0
-do_pktgen_test = 0
+do_pktgen_test = 1         # default; each topology below overrides it
 seed = 0
 payload_size = [33]        # swept; 4096 needs MTU 9000 on hosts AND switch ports
 num_repeats = 3
@@ -104,13 +104,14 @@ data_mac = "FILL"
 # the VIP goes on the storage hosts and is REMOVED from every other host.
 # A topology with no clients = PKTGEN run: the switch packet generator is the client (offered load = nsperpkt).
 # Storage replies go to the pktgen packets' source IP, so pktgen_src_ip gets a static ARP entry on the storage hosts.
-# Keys allowed inside a topology: storage, clients, replicas, acks_required, pktgen_src_ip, pktgen_src_mac,
+# Keys allowed inside a topology: storage, clients, replicas, acks_required, nsperpkt, do_pktgen_test, pktgen_src_ip, pktgen_src_mac,
 # switch_yaml_extra (merged on top of [cluster.switch_yaml_extra]).
 # ------------------------------------------------------------------------------------------------------------------
 topologies = ["client"]                # e.g. ["client", "pktgen"]
 
 # hostA = clients, hostB = one storage replica.  Storage process = one entry; its UDP port is its replica id.
 [cluster.topology.client]
+do_pktgen_test = 0                     # token only: the switch generates no appends, the hosts are the clients
 replicas = 1
 acks_required = 0                      # quorum - 1
 clients = [ { host = "hostA", recv_port_base = 7000 } ]   # client processes go round-robin over these entries
@@ -123,12 +124,16 @@ storage = [ { host = "hostB", port = 5001, threads = 4 } ]
 # The switch multicasts each append to the two storage ports; each copy must carry the receiving host's MAC:
 # either the egress per-port MAC rewrite, or give both data NICs the SAME MAC (vip_mac) -- see the runbook.
 [cluster.topology.pktgen]
+nsperpkt = [10000, 2000, 1000, 500]    # offered load sweep (1e9 / ns = pkts/s per generator): 100K..2M/s. Overrides the top-level list
 replicas = 2
 acks_required = 1                      # wait for both (quorum 2) -- or 0 to commit after the first ack
 pktgen_src_ip = "10.10.1.200"          # FILL: source IP the switch puts in pktgen appends (unused in the subnet)
 pktgen_src_mac = "0a:00:00:00:00:fe"   # any MAC; never starting with 02 (the egress parser reads byte 0 as pkt_type)
 storage = [ { host = "hostA", port = 5001, threads = 4 }, { host = "hostB", port = 5001, threads = 4 } ]
 clients = []
+do_pktgen_test = 1                     # the switch packet generator is the client
+# How test.py addresses the generated appends (keys read by the proposed test.py change; keep in sync with the values above)
+switch_yaml_extra = { pktgen_dst_ip = "10.10.1.100", pktgen_dst_mac = "FILL:vip_mac", pktgen_src_ip = "10.10.1.200", pktgen_src_mac = "0a:00:00:00:00:fe", pktgen_dst_port = 5001, pktgen_src_port = 6000 }
 
 # ------------------------------------------------------------------------------------------------------------------
 # YAML templates written for each process. {placeholders}: storage -> stor_id stor_port stor_threads host_data_ip iface
