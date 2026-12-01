@@ -511,7 +511,7 @@ class ViewChangeTest(BfRuntimeTest):
         logger.info("Here is the actual pipe id: {}".format(pipe_id))
 
         ############### Number of total packets TODO this should be DELETED!
-        target_dest = "/root/pipe{}_{}_nsperpkt.json".format(pipe_id, nsperpkt)
+        target_dest = "{}/pipe{}_{}_nsperpkt.json".format(self.json_dir, pipe_id, nsperpkt)
         telemetry_payload = {
             #"total_number_of_packets": int(cnt_pkts),
             #"throughput_pps": float(pkts_tput),
@@ -844,6 +844,7 @@ class ViewChangeTest(BfRuntimeTest):
         pktgen_src_ip = data.get('pktgen_src_ip', None)
         pktgen_dst_port = data.get('pktgen_dst_port', 1234)
         pktgen_src_port = data.get('pktgen_src_port', 5678)
+        self.json_dir = data.get('remote_json_dir', '/root')
 
         active_switches = data['active_switches']
 
