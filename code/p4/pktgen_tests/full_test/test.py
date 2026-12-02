@@ -677,6 +677,12 @@ class ViewChangeTest(BfRuntimeTest):
 		    upper_commit_seq = self.get_register_number(bfrt_info, targets[pipe_id], high_rep_reg_name)
 		    lower_commit_seq = self.get_register_number(bfrt_info, targets[pipe_id], low_rep_reg_name)
 		    print("Highest committed sequence number components: {} upper and {} lower".format(upper_commit_seq, lower_commit_seq))
+                    it_now = self.get_register_number(bfrt_info, targets[pipe_id], "MyIngress{}.cntrl_pkt_it".format(pipe_id)) # ADDED Dec 1: DIAG
+                    prev_it = it_now - 1 if it_now > 0 else 0 # ADDED Dec 1: DIAG (latest complete iteration)
+                    g_lower = self.get_register_number_at_idx(bfrt_info, targets[pipe_id], "MyIngress{}.map_from_lower_gsn".format(pipe_id), prev_it) # ADDED Dec 1: DIAG
+                    g_upper = self.get_register_number_at_idx(bfrt_info, targets[pipe_id], "MyIngress{}.map_from_upper_gsn".format(pipe_id), prev_it) # ADDED Dec 1: DIAG
+                    local_cnt = self.get_register_number(bfrt_info, targets[pipe_id], "MyIngress{}.local_seq_no".format(pipe_id)) # ADDED Dec 1: DIAG
+                    print("DIAG it={} G[it-1]=({}, {}) local_seq_no={}".format(it_now, g_upper, g_lower, local_cnt)) # ADDED Dec 1: DIAG
 
                    
                     # measure size of ack count table TODO
@@ -914,7 +920,7 @@ class ViewChangeTest(BfRuntimeTest):
             pipe_idx = pipe_cfg['pipe_id']
             next_hop_port_id = pipe_cfg['next_ring_hop_id']
             switch_id = pipe_cfg['logical_switch_id']
-            shards_to_ports = pipe_cfg['shards_to_ports']
+            shards_to_ports = pipe_cfg.get('shards_to_ports', {})
             queue_ports_pipe = []
             if pipe_idx == 0:
                 queue_ports_pipe = recirc_ports + wait_ports + [port_to_pipe_0]

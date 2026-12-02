@@ -303,7 +303,7 @@ control MyIngress0(inout headers hdr,
 	    constants;
 	}
 	size = 1;
-	default_action = constants(1, 0, 0, 1, 0, 0);
+	default_action = constants(1, 0, 0, 0, 0, 0);
     }
 
     /**** ROUTING *****/
@@ -1041,8 +1041,9 @@ control MyIngress0(inout headers hdr,
 	}
 
 	if (meta.upper_ready_for_ack == 2 || (meta.lower_ready_for_ack == 1 && meta.upper_ready_for_ack == 1)) {
-	    bit<32> slot = get_ack_idx.execute(0);
-	    meta.ack_ready = check_ack.execute(slot);
+	    //bit<32> slot = get_ack_idx.execute(0);
+	    //meta.ack_ready = check_ack.execute(slot);
+	    meta.ack_ready = check_ack.execute((bit<32>)(hdr.append.lower_g_idx[15:0]));
 	    if (meta.ring_process == TYPE_APPEND_RESP && meta.ack_ready == 1) {
 		bit<32> status = write_upper_replicated_seq_no.execute(0); // TODO TODO
 		if (status == 2) {
@@ -1997,8 +1998,9 @@ control MyIngress1(inout headers hdr,
 	}
 	
 	if (meta.upper_ready_for_ack == 2 || (meta.lower_ready_for_ack == 1 && meta.upper_ready_for_ack == 1)) {
-	    bit<32> slot = get_ack_idx.execute(0);
-	    meta.ack_ready = check_ack.execute(slot);
+	    //bit<32> slot = get_ack_idx.execute(0);
+	    //meta.ack_ready = check_ack.execute(slot);
+	    meta.ack_ready = check_ack.execute((bit<32>)(hdr.append.lower_g_idx[15:0]));
 	    if (meta.ring_process == TYPE_APPEND_RESP && meta.ack_ready == 1) {
 		bit<32> status = write_upper_replicated_seq_no.execute(0); // TODO TODO
 		if (status == 2) {
