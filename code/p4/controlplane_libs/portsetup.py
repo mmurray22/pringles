@@ -9,10 +9,10 @@ class PortSetup:
         self.port_hdl_info_table = bfrt_info.table_get("$PORT_HDL_INFO")
         self.port_fp_idx_info_table = bfrt_info.table_get("$PORT_FP_IDX_INFO")
         self.port_str_info_table = bfrt_info.table_get("$PORT_STR_INFO")
-	self.dataplane = ptf.dataplane_instance
+        self.dataplane = ptf.dataplane_instance
         self.dataplane.flush()
         self.logger = logger
-	self.ports = []
+        self.ports = []
 
     def port_setup(self, target, port, use_loopback, port_speed, port_fec):
         self.logger.info("Test Port cfg table add and read operations")
@@ -36,10 +36,10 @@ class PortSetup:
                                             gc.DataTuple('$TX_MTU', 9000),
                                             gc.DataTuple('$RX_MTU', 9000),
                                             gc.DataTuple('$PORT_ENABLE', bool_val=True)])])
-					    #gc.DataTuple('$N_LANES', 4)])])
+                                            #gc.DataTuple('$N_LANES', 4)])])
 
     def store_all_ports(self, loop_ports, no_loop_ports):
-    	self.ports = sorted(list(loop_ports | no_loop_ports))
+        self.ports = sorted(list(loop_ports | no_loop_ports))
         return self.ports
     
     def port_stats_snapshot(self, bfrt_info, target):

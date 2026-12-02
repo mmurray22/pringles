@@ -34,6 +34,7 @@ import logging
 import argparse
 import signal
 import subprocess
+import shlex  # ADDED Dec 1: quote switch commands for the sudo wrapper
 import yaml
 import math
 import itertools  #TODO Nov 24th
@@ -183,12 +184,21 @@ class ExperimentConfig:
     p4_program_name: str = "pktgen"
     p4_program_dir: str = "/root/pringles/code/p4/pktgen_tests/full_test"
     remote_json_dir: str = "/root"
+    switch_use_sudo: bool = False  # ADDED Dec 1: True = EVERY switch command runs as `<switch_sudo_prefix> bash -c '<cmd>'`. False = old behavior
+    switch_sudo_prefix: str = "sudo -n"  # ADDED Dec 1: used only when switch_use_sudo; "sudo -n -i" for root's login environment
+    switch_dp_env: str = ""  # ADDED Dec 1: run in the same shell before run_switchd.sh, e.g. "cd /opt/p4-root/bf-sde-9.13.4 && source ./script.sh"
+    cpu_interface: str = "enp5s0"  # ADDED Dec 1: switch CPU-port netdev for test.py (was hard-coded); "ens1" on edgecore1
+    cpu_port: int = 192  # ADDED Dec 1: CPU-port devport (was hard-coded)
+    dp_startup_wait_s: int = 0  # ADDED Dec 1: seconds to wait after run_switchd.sh before launching run_p4_tests.sh (0 = old behavior)
+    switchd_args: str = "--arch tofino"  # ADDED Dec 1: run_switchd.sh flags before -p (default = old switches; SDE 9.13.4: "--arch tf1")
+    p4_tests_pre_args: str = "--arch tofino"  # ADDED Dec 1: run_p4_tests.sh flags before -p (default = old switches; SDE 9.13.4: "--arch tf1")
+    p4_tests_post_args: str = "--target hw --veth-exists"  # ADDED Dec 1: run_p4_tests.sh flags after -t (default = old; 9.13.4 has no --veth-exists: "--target hw --no-veth")
+    switch_cp_env: str = ""  # ADDED Dec 1: run in the same shell before run_p4_tests.sh: env vars only, must NOT reload drivers under a running bf_switchd
     local_results_dir: str = "/home/mic/Programming/PhD/pringles/experiments/pktgen_tests/results"
     nsperpkt: List[int] = None
     exp_type: int = 1
     num_shards: int = 1
     shard_size: int = 1
-    shards_to_ports: List[List[dict]] = None  # CHANGE Nov 30: [switch_id][pipe_id] -> {shard_id: devport}, from the TOML; written into that pipe's entry in the YAML
     timeout: int = 1
 
 @dataclass
@@ -260,6 +270,8 @@ class RemoteBenchmarkOrchestrator:
 
     def _execute_remote_cmd(self, node: SwitchNode, cmd: str) -> subprocess.CompletedProcess:
         """Executes a command on a switch passing through the jumpbox tunnel."""
+        if self.config.switch_use_sudo:  # ADDED Dec 1
+            cmd = f"{self.config.switch_sudo_prefix} bash -c {shlex.quote(cmd)}"  # ADDED Dec 1: whole command (pipes, redirects, &, $!) runs as root
         full_command = self._build_ssh_base(node) + [cmd]
         printable_cmd = " ".join(f"'{arg}'" if " " in arg or ";" in arg else arg for arg in full_command)
         NodeLoggerAdapter(logger, {'node': f"Switch-{node.switch_id}"}).info(f"Executing Remote Command:\n  {printable_cmd}")
@@ -287,7 +299,8 @@ class RemoteBenchmarkOrchestrator:
         node_log = NodeLoggerAdapter(logger, {'node': f"Primary-Switch-{primary_node.switch_id}"})
         node_log.info(f"Purging legacy JSON metrics from directory: {self.config.remote_json_dir} before starting...")
 
-        clear_cmd = f"find {self.config.remote_json_dir} -maxdepth 1 -name '*.json' ! -name 'bench_config.json' -exec rm -f {{}} +"
+        # REMOVED: clear_cmd = f"find {self.config.remote_json_dir} -maxdepth 1 -name '*.json' ! -name 'bench_config.json' -exec rm -f {{}} +"
+        clear_cmd = f"mkdir -p {self.config.remote_json_dir} && chmod 755 {self.config.remote_json_dir} && find {self.config.remote_json_dir} -maxdepth 1 -name '*.json' ! -name 'bench_config.json' -exec rm -f {{}} +"  # CHANGE Dec 1: folder may not exist yet
         try:
             self._execute_remote_cmd(primary_node, clear_cmd)
             node_log.info("Remote environment reset complete. Discovered output structures neutralized.")
@@ -321,14 +334,6 @@ class RemoteBenchmarkOrchestrator:
             node_log.warning(f"No specific wait array mapped for switch {switch_id} pipe {pipe_id}. Defaulting to empty array.")
             active_wait_ports = []
 
-        # CHANGE Nov 30: this PIPE's {shard_id: devport} map. TOML table keys are always strings, so both sides are converted to int here: the control plane
-        # CHANGE Nov 30: hands the dict straight to setup_sharding (shard_id -> a table key, port -> an int action parameter), so it needs int keys and values.
-        if self.config.shards_to_ports and switch_id < len(self.config.shards_to_ports) and pipe_id < len(self.config.shards_to_ports[switch_id]):  # CHANGE Nov 30
-            shards_to_ports = {int(s): int(p) for s, p in self.config.shards_to_ports[switch_id][pipe_id].items()}  # CHANGE Nov 30
-        else:  # CHANGE Nov 30
-            node_log.warning(f"No shards_to_ports entry for switch {switch_id} pipe {pipe_id}. Defaulting to an empty mapping.")  # CHANGE Nov 30
-            shards_to_ports = {}  # CHANGE Nov 30
-
         if switch_id < len(self.config.ports_to_ring_members):
             active_ring_ports = self.config.ports_to_ring_members[switch_id]
         else:
@@ -343,7 +348,6 @@ class RemoteBenchmarkOrchestrator:
             "physical_ports": active_ring_ports,
             "total_recirc_ports": self.current_recirc,
             "next_ring_hop_id": next_ring_hop_id,
-            "shards_to_ports": shards_to_ports,  # CHANGE Nov 30: read by the control plane as pipe_cfg['shards_to_ports'] (already in your new control plane)
             "logical_switch_id": logical_switch_id
         }
 
@@ -405,8 +409,10 @@ class RemoteBenchmarkOrchestrator:
             "meta_circulate": 1,
             "out_cntrl": 1,
             "in_cntrl": 1,
-            "cpu_interface": "enp5s0",
-            "cpu_port": 192,
+            # REMOVED: "cpu_interface": "enp5s0",
+            # REMOVED: "cpu_port": 192,
+            "cpu_interface": self.config.cpu_interface,  # CHANGE Dec 1: from the TOML
+            "cpu_port": self.config.cpu_port,  # CHANGE Dec 1: from the TOML
             "start_view": 1,
             "device_number": 0,
             "port_fec": "BF_FEC_TYP_NONE",
@@ -429,6 +435,7 @@ class RemoteBenchmarkOrchestrator:
             "sde_path": self.config.sde_path,
             "p4_program_name": self.config.p4_program_name,
             "p4_program_dir": self.config.p4_program_dir,
+            "remote_json_dir": self.config.remote_json_dir,  # ADDED Dec 1: test.py writes its per-pipe JSONs here (one source of truth)
             "is_primary": node.is_primary,
             "wait_time": 5 if node.is_primary else self.config.wait_time,
             "lower_time_bound": self.current_lower_time_bound,
@@ -505,11 +512,14 @@ class RemoteBenchmarkOrchestrator:
         launch_order = [n for n in self.nodes if not n.is_primary] + [n for n in self.nodes if n.is_primary]
         for idx, node in enumerate(launch_order):
             node_log = NodeLoggerAdapter(logger, {'node': f"Switch-{node.switch_id}"})
+            dp_env = ("{ %s; } > /tmp/p4_env.log 2>&1; " % self.config.switch_dp_env) if self.config.switch_dp_env else ""  # ADDED Dec 1: env output kept off stdout (stdout = the PID)
             dp_cmd = (
+                f"{dp_env}"  # ADDED Dec 1: SDE env + drivers, same shell as the launch
                 f"nohup {self.config.sde_path}/run_switchd.sh "
-                f"--arch tofino "
+                # REMOVED: f"--arch tofino "
+                f"{self.config.switchd_args} "  # CHANGE Dec 1: per-environment flags (default = "--arch tofino")
                 f"-p {self.config.p4_program_name} "
-                f"> /tmp/p4_dataplane.log 2>&1 & echo $!"
+                f"> /tmp/p4_dataplane.log 2>&1 < /dev/null & echo $!"  # CHANGE Dec 1: < /dev/null so ssh never waits on stdin
             )
             res = self._execute_remote_cmd(node, dp_cmd)
             node.dp_pid = int(res.stdout.strip())
@@ -518,6 +528,9 @@ class RemoteBenchmarkOrchestrator:
                 node_log.info("Pacing activation cycle: Holding 15 seconds for target ASIC initialization...")
                 time.sleep(15)
 
+        if self.config.dp_startup_wait_s:  # ADDED Dec 1: let bf_switchd finish bring-up before the control plane connects
+            log.info(f"Waiting {self.config.dp_startup_wait_s}s for the data plane to finish starting...")  # ADDED Dec 1
+            time.sleep(self.config.dp_startup_wait_s)  # ADDED Dec 1
         log.info("Executing driver stability health checks across active nodes...")
         for node in self.nodes:
             self._execute_remote_cmd(node, f"kill -0 {node.dp_pid}")
@@ -532,14 +545,18 @@ class RemoteBenchmarkOrchestrator:
             except Exception:
                 node_log.warning(f"Configuration file {self.remote_yaml_path} was NOT found or is unreadable right now!")
 
+            cp_env = ("{ %s; } > /tmp/p4_env_cp.log 2>&1; " % self.config.switch_cp_env) if self.config.switch_cp_env else ""  # ADDED Dec 1
             cp_cmd = (
+                f"{cp_env}"  # ADDED Dec 1: SDE env vars, same shell as the launch
                 f"nohup {self.config.sde_path}/run_p4_tests.sh "
-                f"--arch tofino "
+                # REMOVED: f"--arch tofino "
+                f"{self.config.p4_tests_pre_args} "  # CHANGE Dec 1: per-environment flags (default = "--arch tofino")
                 f"-p {self.config.p4_program_name} "
                 f"-t {self.config.p4_program_dir} "
-                f"--target hw "
-                f"--veth-exists "
-                f"> /tmp/p4_controlplane.log 2>&1 & echo $!"
+                # REMOVED: f"--target hw "
+                # REMOVED: f"--veth-exists "
+                f"{self.config.p4_tests_post_args} "  # CHANGE Dec 1: per-environment flags (default = "--target hw --veth-exists")
+                f"> /tmp/p4_controlplane.log 2>&1 < /dev/null & echo $!"  # CHANGE Dec 1: < /dev/null
             )
             res = self._execute_remote_cmd(node, cp_cmd)
             node.cp_pid = int(res.stdout.strip())

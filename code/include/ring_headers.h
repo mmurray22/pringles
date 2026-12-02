@@ -2,12 +2,19 @@
  * Contains custom network headers required by certain logging
  * systems. Many use the standard UDP headers, but some require custom
  * headers with custom information.
+ *
+ * CHANGE Dec 1: every struct below now matches the P4 wire format in
+ * code/p4/common/64_bit_headers.p4 (the authoritative layout), and a
+ * static_assert per struct stops the build if they ever drift apart again.
+ * All multi-byte fields are big-endian on the wire (ntohs / ntohl / be64toh).
  */
+#pragma once // ADDED Dec 1
 #include <memory>
 #include <cstdint>
 
 /*New ethernet header types*/
 #define ETH_CLI_SEQ 0x1414
+#define ETH_APPEND_PRE 0x0863
 #define ETH_APPEND_REQ 0x0860
 #define ETH_APPEND_RESP 0x861
 #define ETH_READ_REQ 0x870
@@ -15,6 +22,10 @@
 #define ETH_SUBSCRIBE_ENTRY 0x850
 #define ETH_TAIL_REQ 0x840
 #define ETH_TAIL_RESP 0x841
+
+#define P4_CANARY 0xA5
+#define P4_EXP_TYPE_STORAGE 3
+#define P4_EXP_TYPE_STREAM 3
 
 #define ETH_APPEND_STREAM_REQ 0x0760
 #define ETH_APPEND_STREAM_RESP 0x761
@@ -24,115 +35,74 @@
 
 // The type indicator header
 // REQUIRED FOR ALL PACKETS
-struct ring_type {
-    // Type of packet
+// P4: ring_type_t (8 B)
+struct __attribute__((packed)) ring_type {
     uint16_t type;
-    uint16_t num_entries;
-    // Filled in by switch
-    uint32_t shard_id;
-    // FROM CLIENT: client unique ID
-    uint32_t cid;
-    // Switch ID - filled in by switch operations
-    uint32_t switch_to_process;
+    uint16_t shard_id;
+    uint16_t pipe_ts;
+    uint16_t start_ts;
 };
 
 
 // Append request - from client
-// Size: 448 bytes TODO old
-struct ring_append_entry {
-    // FROM CLIENT: nonce to uniquely identify this append message
-    uint32_t nonce;
-    // FROM CLIENT: To tell the storage server how many bytes each payload is
-    uint32_t payload_size;
-    //FROM CLIENT
+// P4: append_entry_t (26 B). Followed on the wire by the 1-byte canary, then the payload (offset 35).
+struct __attribute__((packed)) ring_append_entry {
     uint32_t stream_id;
-    // FROM NETWORK: Global sequence number of the message
-    uint32_t g_idx; // TODO: Make this 2^64
-    // Number of payloads in batch
-    uint32_t batch_size;
-    // FROM NETWORK: view number of switch forwarding entry
-    uint32_t ring_view;
-    // FROM NETWORK: status bits to indicate processing stage
-    uint32_t status;
-    // FROM NETWORK: number of times control packet was seen
-    uint32_t cntrl_pkt_it;
-    // FROM CLIENT
-    uint32_t thread_id;
-    // FROM CLIENT
-    uint32_t client_ip;
-    // FROM CLIENT
-    uint16_t recv_port;
-    // TESTING
-    uint32_t timestamp; // Ingress timestamp? TODO
-    // MEASUREMENT?
+    uint32_t upper_g_idx; 
+    uint32_t lower_g_idx; 
+    uint32_t local_seq_cntr;
+    // REMOVED: uint32_t cntrl_pkt_it;
+    uint16_t cntrl_pkt_it; // CHANGE Dec 1: bit<16> in the P4 (the 32-bit version shifted every later field by 2 bytes)
+    uint8_t exp_type;
+    uint8_t seq_recirc;
+    uint32_t start_ts;
+    uint16_t payload_size;
 };
 
 // Read request - from client
-// Size: 352 bytes TODO old
-struct ring_read_entry {
-    // FROM CLIENT: nonce to uniquely identify this append message
-    uint32_t nonce;
-    // FROM CLIENT: To tell the storage server how many bytes each payload is
+// P4: read_entry_t (22 B). Followed on the wire by the 1-byte canary, then the payload (offset 31).
+struct __attribute__((packed)) ring_read_entry { // CHANGE Dec 1: field order and widths from the P4
+    uint16_t nonce;
     uint32_t payload_size;
-    // FROM CLIENT
     uint32_t stream_id;
-    // FROM NETWORK: Global sequence number of the message
-    uint32_t g_idx;
-    // FROM NETWORK: view number of switch forwarding entry
-    uint32_t ring_view;
-    // FROM NETWORK: status bits to indicate processing stage
-    uint32_t status;
-    // FROM CLIENT
-    uint32_t thread_id;
-    // FROM CLIENT
-    uint16_t recv_port;
-    // FROM CLIENT
-    uint32_t client_ip;
-    // TESTING
-    uint32_t timestamp;
-    uint32_t circs; // to keep track of how many times the packet has recirculated, for timeout reasons
+    uint64_t g_idx;      // one 64-bit field on the wire: use be64toh() / htobe64()
+    uint16_t ring_view;  // set by the switches
+    uint16_t recv_port;  // set by the switches
 };
 
-// Append ACK - from storage server TODO not going to use?
-// Size: 96 bytes
-struct ring_append_ack {
-    // client unique ID
-    uint32_t cid;
-    // Nonce for corresponding the request 
-    uint32_t nonce;
-    // Global index being acked
+// Subscribe
+// P4: subscribe_req_t (12 B)
+struct __attribute__((packed)) ring_subscribe_entry {
     uint32_t g_idx;
-
-};
-
-// Subscribe 
-struct ring_subscribe_entry {
-    // FROM NETWORK: Global sequence number of the message
-    uint32_t g_idx;
-    // FROM CLIENT
     uint32_t stream_id;
-    // Bool on whether to subscribe?
-    uint32_t subscribe;
-    // FROM CLIENT
-    uint32_t client_ip;
-    // FROM CLIENT
-    uint16_t recv_port;
+    uint16_t recv_port;      // ADDED Dec 1: present in the P4
+    uint16_t subscribe_port; // ADDED Dec 1: present in the P4
 };
 
 // Tail requests
-struct ring_tail_req {
-    // Nonce for corresponding the request 
-    uint32_t nonce;
-    // Keeps track of how many nodes in the ring the tail request has been passed to
-    uint32_t hops;
-    // Tail sequence number
-    uint32_t tail_seq_no;
-    // FROM CLIENT
-    uint32_t client_ip;
-    // FROM CLIENT
-    uint16_t recv_port;
-
+// P4: tail_req_t (14 B)
+struct __attribute__((packed)) ring_tail_req {
+    uint16_t nonce;          // ADDED Dec 1: first field in the P4
+    uint8_t hops;
+    uint8_t start_switch_id;
+    uint32_t upper_tail_seq_no;
+    uint32_t lower_tail_seq_no;
+    uint16_t recv_port;      // ADDED Dec 1: last field in the P4
 };
+
+// Canary
+// P4: canary_t (1 B)
+struct __attribute__((packed)) canary {
+    uint8_t magic; // Will be defined as P4 Canary value
+};
+
+// ADDED Dec 1: compile-time checks against the P4 wire sizes (64_bit_headers.p4)
+static_assert(sizeof(struct ring_type) == 8, "ring_type must match P4 ring_type_t (8 B)");
+static_assert(sizeof(struct ring_append_entry) == 26, "ring_append_entry must match P4 append_entry_t (26 B)");
+static_assert(sizeof(struct ring_read_entry) == 22, "ring_read_entry must match P4 read_entry_t (22 B)");
+static_assert(sizeof(struct ring_subscribe_entry) == 12, "ring_subscribe_entry must match P4 subscribe_req_t (12 B)");
+static_assert(sizeof(struct ring_tail_req) == 14, "ring_tail_req must match P4 tail_req_t (14 B)");
+static_assert(sizeof(struct canary) == 1, "canary must be 1 B");
 
 
 inline size_t get_ring_append_size() {
@@ -141,10 +111,6 @@ inline size_t get_ring_append_size() {
 
 inline size_t get_ring_type_size() {
     return sizeof(struct ring_type);
-}
-
-inline size_t get_ring_append_ack_size() { // TODO not going to use
-    return sizeof(struct ring_append_ack); 
 }
 
 inline size_t get_ring_read_size() {
@@ -158,4 +124,3 @@ inline size_t get_ring_subscribe_size() {
 inline size_t get_ring_tail_size() {
     return sizeof(struct ring_tail_req);
 }
-// TODO Trim requests

@@ -101,9 +101,9 @@ view_change_switch = 2
 trigger_wait_time = 5
 do_view_change = 0
 do_ring_link_test = 0
-do_pktgen_test = 0
+do_pktgen_test = 1
 seed = 0
-payload_size = [33] #TODO Nov 24th: now a list; every payload is swept, e.g. [33, 100, 500, 1000]. A single number (payload_size = 33) still works
+payload_size = [33, 100, 500, 4000] #TODO Nov 24th: now a list; every payload is swept, e.g. [33, 100, 500, 1000]. A single number (payload_size = 33) still works
 num_repeats = 1 #TODO Nov 24th: run each (nsperpkt, payload) point this many times in a row, e.g. 5
 nsperpkt = [1] #1, 1000000000, 100000000, 10000000, 1000000, 100000, 10000, 1000, 500, 100, 50, 10, 1]
 # 1: Sequencing only experiment

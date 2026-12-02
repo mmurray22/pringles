@@ -1,6 +1,7 @@
 #include <vector>
 #include <optional>
 #include <set>
+#include <atomic>
 #include <tbb/concurrent_unordered_set.h>
 #include <tbb/concurrent_vector.h>
 #include "network.h"
@@ -23,6 +24,7 @@ class LogStorage : public BaseStorage {
 
 	bool recover_storage_server();
 	bool store(uint64_t idx, std::string entry);
+	int store_checked(uint64_t idx, const std::string& entry);
 	std::string get(uint64_t idx);
 	void wait_to_finish();
 	void change_view(uint64_t new_view_num);
@@ -44,7 +46,7 @@ class LogStorage : public BaseStorage {
 	uint64_t shard_id;
 	uint64_t shard_switch_id;
 	uint64_t view_num;
-	bool end_thread = false;
+	std::atomic<bool> end_thread{false};
 
 
 	std::string switch_ip;
@@ -59,7 +61,7 @@ class LogStorage : public BaseStorage {
 	uint64_t max_duration;
 	uint64_t append_cntr = 0;
 	uint64_t read_cntr = 0;
-	uint64_t max_append_idx = 0;
+	std::atomic<uint64_t> max_append_idx{0};
 	
 
 	std::array<uint8_t,6> switch_mac;
